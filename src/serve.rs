@@ -612,13 +612,16 @@ impl Server {
             ("GET", "/api/agents") => {
                 let agents: Vec<Value> =
                     st.store.agents().list().iter().map(|a| a.to_json()).collect();
+                let mut mcp_presets = crate::mcp_presets::names();
+                mcp_presets.push(crate::chat_tools::PREFIX.to_string());
+                mcp_presets.sort();
                 sink.json(
                     200,
                     &json!({
                         "projectRoot": st.project_root,
                         "agents": agents,
                         "engagements": crate::agent_loader::ENGAGEMENTS,
-                        "mcpPresets": crate::mcp_presets::names(),
+                        "mcpPresets": mcp_presets,
                     }),
                 )
             }

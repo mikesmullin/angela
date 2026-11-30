@@ -7,7 +7,7 @@ use crate::approvals::Approvals;
 use crate::cancel::Cancel;
 use crate::serve::AppState;
 
-const PREFIX: &str = "chat";
+pub const PREFIX: &str = "chat";
 
 pub type ExtraTools = Arc<dyn Fn(&mut Agent, &str) + Send + Sync>;
 
@@ -17,10 +17,22 @@ pub fn set_extra_tools(f: ExtraTools) {
     let _ = EXTRA.set(f);
 }
 
-const READ_CAP: usize = 48 * 1024;
-
 fn tool_name(tool: &str) -> String {
     format!("{PREFIX}__{tool}")
+}
+
+
+pub fn names() -> Vec<String> {
+    [
+        "sessions_list",
+        "sessions_read",
+        "sessions_create",
+        "sessions_prompt",
+        "participants_list",
+    ]
+    .iter()
+    .map(|t| tool_name(t))
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,7 +118,7 @@ pub fn register(
         agent,
         "sessions_list",
         "List the conversations in this workspace, with their metadata: \
-         id, title, agent, model, status, turn count, context window cap, \
+         id, title, project, agent, model, status, turn count, context window cap, \
          created/modified times, and how long ago they were modified. \
          Optional `query` filters by title or id.",
         json!({
@@ -146,6 +158,7 @@ pub fn register(
                 rows.push(json!({
                     "id": id,
                     "title": title,
+                    "project": s.get("project").cloned().unwrap_or(Value::Null),
                     "agent": s.get("agent").cloned().unwrap_or(Value::Null),
                     "model": s.get("model").cloned().unwrap_or(Value::Null),
                     "status": s.get("status").cloned().unwrap_or(Value::Null),
@@ -167,15 +180,19 @@ pub fn register(
     if one(
         agent,
         "sessions_read",
-        "Read one conversation's transcript. `mode`: \"summary\" (only the \
-         user prompts and assistant replies) or \"detail\" (everything, \
-         including reasoning and tool calls). Long transcripts are truncated \
-         with a notice.",
+        "Read one conversation's transcript, with optional pagination. `mode: \
+         summary (user prompts and assistant replies only) or detail \
+         (everything, including reasoning and tool calls). `offset` (default 0) is \
+         the 0-based message index to start from; `limit` (default 0) is the number \
+         of messages to return, 0 = all remaining. For long sessions, read in pages \
+         (e.g. limit 10-20) and use `totalMessages`/`more` to walk through.",
         json!({
             "type": "object",
             "properties": {
                 "sessionId": { "type": "string", "description": "which conversation to read" },
-                "mode": { "type": "string", "enum": ["summary", "detail"], "description": "summary (default) or detail" }
+                "mode": { "type": "string", "enum": ["summary", "detail"], "description": "summary (default) or detail" },
+                "offset": { "type": "number", "description": "0-based message index to start from (default 0)" },
+                "limit": { "type": "number", "description": "number of messages to return (default 0 = all remaining; for long sessions use a small limit e.g. 10-20 and paginate)" }
             },
             "required": ["sessionId"]
         }),
@@ -191,6 +208,14 @@ pub fn register(
                 return Err("sessionId is required".into());
             }
             let detail = args.get("mode").and_then(Value::as_str) == Some("detail");
+            let num = |k: &str| {
+                args
+                    .get(k)
+                    .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| (f.max(0.0)) as u64)))
+                    .unwrap_or(0)
+            };
+            let offset = num("offset");
+            let limit = num("limit");
             let rows: Vec<Value> = crate::serve::reconstruct_messages(&a.store, id)
                 .into_iter()
                 .filter(|r| {
@@ -201,13 +226,34 @@ pub fn register(
                         )
                 })
                 .collect();
-            let mut text = json!({ "sessionId": id, "mode": if detail { "detail" } else { "summary" }, "messages": rows }).to_string();
-            if text.len() > READ_CAP {
-                text.truncate(READ_CAP);
-                text.push_str(&format!(
-                    "\n… truncated at {READ_CAP} bytes — ask again with a narrower question."
-                ));
-            }
+            let total = rows.len() as u64;
+            let start_idx = offset.min(total);
+            let count = if limit == 0 {
+                total - start_idx
+            } else {
+                limit.min(total - start_idx)
+            };
+            let page: Vec<Value> = rows
+                .into_iter()
+                .skip(start_idx as usize)
+                .take(count as usize)
+                .collect();
+            let mode_str = if detail {
+                "detail"
+            } else {
+                "summary"
+            };
+            let text = json!({
+                "sessionId": id,
+                "mode": mode_str,
+                "totalMessages": total,
+                "offset": start_idx,
+                "count": count,
+                "limit": limit,
+                "more": (start_idx + count) < total,
+                "messages": page,
+            })
+                .to_string();
             Ok(text)
         }),
     ) {

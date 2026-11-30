@@ -122,6 +122,7 @@ impl McpPool {
         let mut errors = Vec::new();
         for name in names {
             if stop.stopped() { break; }
+            if name == crate::chat_tools::PREFIX { continue; }
             let result = self.get_or_connect(
                 &format!("{name}::{}", file_root.display()),
                 stop, || {
@@ -154,6 +155,7 @@ impl McpPool {
         }
         let kept: Vec<String> = names
             .iter()
+            .filter(|n| n.as_str() != crate::chat_tools::PREFIX)
             .filter(|n| !DISPLACED_BY_SANDBOX.contains(&n.as_str()))
             .cloned()
             .collect();
