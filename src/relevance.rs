@@ -105,6 +105,8 @@ pub fn should_speak(
         base_url: endpoint_url(),
         api_key: std::env::var("ANGELA_DECISIONS_API_KEY").ok(),
         ca_file: None,
+        api: None,
+        compat: None,
     }) {
         Ok(c) => c,
         Err(e) => return quiet(e.to_string()),
