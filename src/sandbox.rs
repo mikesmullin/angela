@@ -156,9 +156,15 @@ pub fn ensure(
     def: &AgentDef,
     cancel: &Cancel,
 ) -> Result<Option<String>, String> {
+    if def.isolation.trim().to_ascii_lowercase() != "sandbox" {
+        return Ok(None);
+    }
     let containerfile = def.containerfile.trim();
     if containerfile.is_empty() {
-        return Ok(None);
+        return Err(format!(
+            "could not start the sandbox for @{}: isolation is 'sandbox' but no Containerfile is set",
+            def.name
+        ));
     }
     let effective = store.effective_session(session_id).ok_or("session not found")?["effective"].clone();
     crate::session_props::check(&effective, def)?;

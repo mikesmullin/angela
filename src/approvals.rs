@@ -106,7 +106,7 @@ impl Approvals {
                 tool: tool.to_string(),
                 command: command.to_string(),
                 args: args.clone(),
-                reason: "not on this session's allowlist".to_string(),
+                reason: "not on this agent's allowlist".to_string(),
             };
             s.waiting.insert(req.id.clone(), (req.clone(), tx));
             req

@@ -3,6 +3,7 @@ pub mod agent_store;
 pub mod approvals;
 pub mod cancel;
 pub mod chat_tools;
+pub mod codemode;
 pub mod conv_store;
 pub mod db;
 pub mod environment;

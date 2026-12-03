@@ -123,6 +123,12 @@ impl McpPool {
         for name in names {
             if stop.stopped() { break; }
             if name == crate::chat_tools::PREFIX { continue; }
+            if name == SANDBOX_SERVER {
+                errors.push(format!(
+                    "agent lists `{SANDBOX_SERVER}` but runs on the host — set its isolation to 'sandbox' or remove it from the MCP servers"
+                ));
+                continue;
+            }
             let result = self.get_or_connect(
                 &format!("{name}::{}", file_root.display()),
                 stop, || {
@@ -153,14 +159,10 @@ impl McpPool {
         if sandbox.trim().is_empty() {
             return self.ensure_cancellable(names, file_root, stop);
         }
-        let kept: Vec<String> = names
-            .iter()
-            .filter(|n| n.as_str() != crate::chat_tools::PREFIX)
-            .filter(|n| !DISPLACED_BY_SANDBOX.contains(&n.as_str()))
-            .cloned()
-            .collect();
         let (mut out, mut errors) = (Vec::new(), Vec::new());
-        for name in &kept {
+        for name in names {
+            if stop.stopped() { break; }
+            if name == crate::chat_tools::PREFIX || name == SANDBOX_SERVER { continue; }
             if stop.stopped() { break; }
             let result = self.get_or_connect(
                 &format!("{name}:sandbox:{sandbox}"),
@@ -181,17 +183,19 @@ impl McpPool {
         }
         if stop.stopped() { return (out, errors); }
 
-        let url = sandbox_rpc_url(sandbox);
-        match self.get_or_connect(&format!("sandbox:{sandbox}"), stop, || {
-            crate::mcp::connect_http_cancellable(SANDBOX_SERVER, &url, CONNECT_TIMEOUT, stop)
-                .map_err(|e| format!("sandbox `{sandbox}`: {e}"))
-        }) {
-            Ok(srv) => out.push(srv),
-            Err(e) => errors.push(format!(
-                "{e} — this conversation is assigned to that sandbox, so its file \
-                 and shell tools are unavailable. They have NOT fallen back to this \
-                 machine."
-            )),
+        if names.iter().any(|n| n == SANDBOX_SERVER) {
+            let url = sandbox_rpc_url(sandbox);
+            match self.get_or_connect(&format!("sandbox:{sandbox}"), stop, || {
+                crate::mcp::connect_http_cancellable(SANDBOX_SERVER, &url, CONNECT_TIMEOUT, stop)
+                    .map_err(|e| format!("sandbox `{sandbox}`: {e}"))
+            }) {
+                Ok(srv) => out.push(srv),
+                Err(e) => errors.push(format!(
+                    "{e} — this conversation is assigned to that sandbox, so its file \
+                     and shell tools are unavailable. They have NOT fallen back to this \
+                     machine."
+                )),
+            }
         }
         (out, errors)
     }
@@ -219,8 +223,6 @@ fn file_root_for(store: &ConvStore, session_id: &str, project_root: &std::path::
         _ => project_root.to_path_buf(),
     }
 }
-
-pub const DISPLACED_BY_SANDBOX: &[&str] = &["file-io", "term-local"];
 
 pub const SANDBOX_SERVER: &str = "sandbox";
 
@@ -336,17 +338,25 @@ pub fn title_from_first_message(store: &ConvStore, session_id: &str, content: &s
     store.update_meta(session_id, patch);
 }
 
+fn install_tool_list_filter(agent: &mut Agent, allow_text: &str) {
+    if allow_text.trim().is_empty() {
+        return;
+    }
+    let text = allow_text.to_string();
+    agent.tool_list_filter = Some(std::sync::Arc::new(move |name: &str| {
+        crate::allowlist::matches_tool(&text, name)
+    }));
+}
+
 pub fn register_tools(
     agent: &mut Agent,
     servers: &[Arc<McpServer>],
     enabled: Option<&Vec<String>>,
     allow_text: &str,
-    policy_mode: &str,
     session: &str,
     approvals: Arc<Approvals>,
     stop: Arc<Cancel>,
 ) -> usize {
-    let enforce = !policy_mode.eq_ignore_ascii_case("auto");
     let allow_text = allow_text.to_string();
     let mut n = 0;
     for srv in servers {
@@ -372,24 +382,22 @@ pub fn register_tools(
                 required,
                 move |args: &Value| {
                     if stop.stopped() { return Ok("stopped".into()); }
-                    if enforce {
-                        let cmd = allowlist::command_line(&gate_name, args);
-                        if !allowlist::is_allowed(&allow_text, &gate_name, &cmd)
-                            && !approvals.pinned(&session, &gate_name, &cmd)
-                        {
-                            let decision = approvals.ask_cancellable(&session, &gate_name, &cmd, args, &stop);
-                            if !decision.allowed() {
-                                return Ok(format!(
-                                    "denied: `{gate_name}`{} was not approved by the user. \
-                                     Do not try it again — use a permitted tool, or explain \
-                                     what you needed it for.",
-                                    if cmd.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" with `{cmd}`")
-                                    }
-                                ));
-                            }
+                    let cmd = allowlist::command_line(&gate_name, args);
+                    if !allowlist::is_allowed(&allow_text, &gate_name, &cmd)
+                        && !approvals.pinned(&session, &gate_name, &cmd)
+                    {
+                        let decision = approvals.ask_cancellable(&session, &gate_name, &cmd, args, &stop);
+                        if !decision.allowed() {
+                            return Ok(format!(
+                                "denied: `{gate_name}`{} was not approved by the user. \
+                                 Do not try it again — use a permitted tool, or explain \
+                                 what you needed it for.",
+                                if cmd.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" with `{cmd}`")
+                                }
+                            ));
                         }
                     }
                     if stop.stopped() { return Ok("stopped".into()); }
@@ -412,16 +420,8 @@ pub fn register_tools(
     n
 }
 
-fn turn_reasoning(def: &AgentDef, session: Option<&Value>) -> Option<String> {
+fn turn_reasoning(def: &AgentDef) -> Option<String> {
     Some(def.reasoning_effort.clone()).filter(|s| !s.trim().is_empty())
-        .or_else(|| session.and_then(|s| s.get("config")).and_then(|c| c.get("reasoningEffort"))
-            .and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(String::from))
-}
-
-fn combined_allowlist(agent: &str, session: Option<&str>) -> String {
-    [agent, session.unwrap_or("")].into_iter()
-        .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>().join("\n")
 }
 
 pub fn build_agent(
@@ -862,7 +862,8 @@ pub fn run_turn(
         let _ = store.append_event(&session_id, NewEvent::new("error", json!({ "message": e })));
         emit(&json!({ "type": "card", "card": { "kind": "error", "text": e } }));
     }
-    if !sandbox.is_empty()
+    if def.mcp.iter().any(|n| n == SANDBOX_SERVER)
+        && !sandbox.is_empty()
         && !stop.stopped()
         && !servers.iter().any(|s| s.name == SANDBOX_SERVER)
     {
@@ -895,7 +896,7 @@ pub fn run_turn(
     let mut agent = Agent::factory(Factory {
         model: Some(model.clone()),
         slot: held_slots.get(&agl::agent::queue_spec(&model)).cloned(),
-        reasoning_effort: turn_reasoning(def, store.effective_session(&session_id).and_then(|v| v.get("effective").cloned()).as_ref()),
+        reasoning_effort: turn_reasoning(def),
         system_prompt: Some(system.clone()).filter(|p| !p.trim().is_empty()),
         retain_history: Some(true),
         parallel_tools: Some(true),
@@ -924,32 +925,13 @@ pub fn run_turn(
             }
         }
     }
-    let session_state = store.effective_session(&session_id).and_then(|v| v.get("effective").cloned());
-    let overridden = session_state
-        .as_ref()
-        .and_then(|s| s.get("allowlist"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let rules = combined_allowlist(&def.allowlist, overridden.as_deref());
-
-    let mode = session_state
-        .as_ref()
-        .and_then(|s| s.get("allowlistMode"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("allowlist")
-        .to_string();
-    let unrestricted = mode == "unrestricted";
-    let allow_text = if unrestricted {
-        "*".to_string()
-    } else {
-        rules.clone()
-    };
+    let rules = def.allowlist.clone();
+    let allow_text = rules.clone();
     let tool_count = register_tools(
         &mut agent,
         &servers,
         def.tools_enabled.as_ref(),
         &allow_text,
-        &def.policy_mode,
         &session_id,
         Arc::clone(approvals),
         Arc::clone(&stop.switch),
@@ -959,11 +941,19 @@ pub fn run_turn(
         app,
         def.tools_enabled.as_ref(),
         &allow_text,
-        &def.policy_mode,
         &session_id,
         Arc::clone(approvals),
         Arc::clone(&stop.switch),
     );
+    crate::codemode::register(
+        &mut agent,
+        def.tools_enabled.as_ref(),
+        &allow_text,
+        &session_id,
+        Arc::clone(approvals),
+        Arc::clone(&stop.switch),
+    );
+    install_tool_list_filter(&mut agent, &allow_text);
     let tool_names: Vec<String> = agent.tools.keys().cloned().collect();
 
     emit(&json!({
@@ -978,10 +968,8 @@ pub fn run_turn(
         "mcp": def.mcp,
         "allowlist": rules,
         "effectiveAllowlist": allow_text,
-        "allowlistMode": mode,
-        "allowlistSource": if overridden.is_some() { "agent + session" } else { "agent" },
-        "allowlistOverridden": overridden.is_some(),
-        "policyMode": def.policy_mode,
+        "allowlistMode": "allowlist",
+        "allowlistSource": "agent",
         "projectRoot": project_root,
     }));
     let _ = tool_count;
@@ -1416,7 +1404,8 @@ pub fn run_round(
                 let _ = store.append_event(&conv, mark.ev("error", json!({ "message": e })));
                 emit(&json!({ "type": "card", "card": { "kind": "error", "text": e } }));
             }
-            if !sandbox.is_empty()
+            if participant_def.mcp.iter().any(|n| n == SANDBOX_SERVER)
+                && !sandbox.is_empty()
                 && !stop.stopped()
                 && !servers.iter().any(|s| s.name == SANDBOX_SERVER)
             {
@@ -1600,7 +1589,7 @@ fn run_participant(
     let mut agent = Agent::factory(Factory {
         model: Some(model.to_string()),
         slot: held_slots.get(&agl::agent::queue_spec(model)).cloned(),
-        reasoning_effort: turn_reasoning(def, store.effective_session(conv).and_then(|v| v.get("effective").cloned()).as_ref()),
+        reasoning_effort: turn_reasoning(def),
         system_prompt: Some(system.clone()),
         retain_history: Some(true),
         parallel_tools: Some(true),
@@ -1616,25 +1605,12 @@ fn run_participant(
         agent.push_context(crate::media::with_images(&store.project_root, msg.clone()));
     }
 
-    let session_state = store.effective_session(conv).and_then(|v| v.get("effective").cloned());
-    let overridden = session_state
-        .as_ref()
-        .and_then(|s| s.get("allowlist"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let rules = combined_allowlist(&def.allowlist, overridden.as_deref());
-    let unrestricted = session_state
-        .as_ref()
-        .and_then(|s| s.get("allowlistMode"))
-        .and_then(|v| v.as_str())
-        == Some("unrestricted");
-    let allow_text = if unrestricted { "*".to_string() } else { rules };
+    let allow_text = def.allowlist.clone();
     register_tools(
         &mut agent,
         servers,
         def.tools_enabled.as_ref(),
         &allow_text,
-        &def.policy_mode,
         conv,
         Arc::clone(approvals),
         Arc::clone(stop),
@@ -1644,11 +1620,19 @@ fn run_participant(
         app,
         def.tools_enabled.as_ref(),
         &allow_text,
-        &def.policy_mode,
         conv,
         Arc::clone(approvals),
         Arc::clone(stop),
     );
+    crate::codemode::register(
+        &mut agent,
+        def.tools_enabled.as_ref(),
+        &allow_text,
+        conv,
+        Arc::clone(approvals),
+        Arc::clone(stop),
+    );
+    install_tool_list_filter(&mut agent, &allow_text);
 
     record_prompt(
         store,

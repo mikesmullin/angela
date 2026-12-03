@@ -17,7 +17,6 @@ pub struct AgentDef {
     pub mcp: Vec<String>,
     pub allowlist: String,
     pub tools_enabled: Option<Vec<String>>,
-    pub policy_mode: String,
     pub parallel_tools: bool,
     pub soul: String,
     pub goals: String,
@@ -31,6 +30,7 @@ pub struct AgentDef {
     pub max_turns: Option<u32>,
     pub file: Option<String>,
     pub containerfile: String,
+    pub isolation: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,8 +72,7 @@ impl Default for AgentDef {
             mcp: Vec::new(),
             allowlist: String::new(),
             tools_enabled: None,
-            policy_mode: "ask".into(),
-            parallel_tools: true,
+                parallel_tools: true,
             soul: String::new(),
             goals: String::new(),
             memory: String::new(),
@@ -85,6 +84,7 @@ impl Default for AgentDef {
             icon: None,
             max_turns: None,
             containerfile: String::new(),
+            isolation: "host".into(),
             file: None,
         }
     }
@@ -138,7 +138,6 @@ impl AgentDef {
             "mcp": self.mcp,
             "allowlist": self.allowlist,
             "toolsEnabled": self.tools_enabled,
-            "policyMode": self.policy_mode,
             "parallelTools": self.parallel_tools,
             "soul": self.soul,
             "goals": self.goals,
@@ -154,6 +153,7 @@ impl AgentDef {
             } else {
                 Some(self.containerfile.clone())
             },
+            "isolation": self.isolation,
             "agentFile": self.file,
         })
     }
@@ -340,14 +340,6 @@ pub fn from_json(name_hint: &str, v: &Value, file: Option<String>) -> AgentDef {
                 }
             }
         },
-        policy_mode: {
-            let p = s(get("policyMode").or_else(|| o.get("policy_mode")));
-            if p.is_empty() {
-                "ask".into()
-            } else {
-                p
-            }
-        },
         parallel_tools: get("parallel_tools")
             .or_else(|| o.get("parallelTools"))
             .and_then(|x| x.as_bool())
@@ -377,6 +369,16 @@ pub fn from_json(name_hint: &str, v: &Value, file: Option<String>) -> AgentDef {
         icon: normalize_icon(&s(get("icon"))),
         max_turns: normalize_max_turns(get("maxTurns").or_else(|| o.get("max_turns"))),
         containerfile: s(get("containerFile").or_else(|| o.get("containerfile"))),
+        isolation: {
+            let raw = s(get("isolation")).trim().to_ascii_lowercase();
+            if raw == "sandbox" || raw == "host" {
+                raw
+            } else if s(get("containerFile").or_else(|| o.get("containerfile"))).trim().is_empty() {
+                "host".into()
+            } else {
+                "sandbox".into()
+            }
+        },
         file,
     };
     let mut seen = Vec::new();
@@ -454,7 +456,6 @@ pub fn default_agent() -> AgentDef {
                  shell commands, rather than guessing. Be concise and concrete, \
                  and use Markdown."
             .into(),
-        policy_mode: "ask".into(),
         ..Default::default()
     }
 }

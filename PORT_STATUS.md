@@ -149,32 +149,25 @@ that matter:
 
 - **Deny by default.** Empty or whitespace-only text permits nothing. A
   missing allowlist must never mean "allow everything".
-- **A malformed pattern denies**, rather than collapsing into a wildcard.
+- **Always enforced.** There is no bypass mode: an agent's allowlist is the
+  only thing that decides whether a call is pre-approved, for every agent, on
+  every turn.
+- **A rule is `tool` or `tool:pattern`,** where `*` matches any run of
+  characters and everything else is literal (case-insensitive, whole-string
+  match). There are no regexes, so there is no such thing as a malformed
+  pattern and no way for one to collapse into a wildcard.
 - Terminal tools (`term_*`, `*__bash`, `*__exec`) match on the **command
   line**; everything else matches on the tool name alone.
-- A denied call returns text the model can read ("denied: … is not on this
-  session's allowlist"), so it can take a different route instead of the turn
-  failing. It is recorded with `ok: false, denied: true`, so the UI renders it
-  as blocked rather than successful.
-- `policyMode: "auto"` is the documented escape hatch that disables
-  enforcement for a trusted project; the default `ask` enforces.
-
-Because this is a security boundary, agreement with the JS is checked by a
-**differential test** (`tests/allowlist_xcompat.rs`) over 30 cases spanning
-exact names, wildcards, anchoring, character classes, counts, malformed
-patterns and terminal command matching — all 30 agree. A second test pins the
-deny-by-default properties directly so they cannot regress quietly.
+- A call that no rule covers raises an approval request; a denial returns
+  text the model can read ("denied: … was not approved by the user"), so it
+  can take a different route instead of the turn failing. It is recorded with
+  `ok: false, denied: true`, so the UI renders it as blocked rather than
+  successful.
+- The allowlist is a property of the **agent**, not the session — a session
+  never overrides it.
 
 Verified live: `file_io__read_file` ran and returned real contents, while
 `file_io__write_file` was blocked and **no file was created** on disk.
-
-### Allowlist editing from the UI
-
-`POST /api/allowlist` persists the session's override, and
-`GET /api/sessions/:id` returns the effective text so the editor can seed
-itself. `overridden: false` **clears** the override so the agent default
-applies again, rather than storing an empty string — which would mean "deny
-everything" and silently disable every tool.
 
 ### Behaviours reproduced deliberately
 
@@ -212,7 +205,7 @@ everything" and silently disable every tool.
   `extractReasoningContent`, `instrumentProviderLogging`.
 - **`serve.mjs` remainder** — the routes that need the harness or the
   approval queue: `POST /api/chat` (the NDJSON card stream — the big one),
-  `/api/approve`, `/api/abort`, `/api/allowlist`, `/api/event/meta`,
+  `/api/approve`, `/api/abort`, `/api/event/meta`,
   `GET /api/pending`, `/api/context-window`. Each currently answers 501.
   `/api/agents` returns `[]` until the agent loader lands.
 - **Interactive approvals.** The allowlist is enforced, but a call that is

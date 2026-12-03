@@ -9,7 +9,69 @@ use crate::serve::AppState;
 
 pub const PREFIX: &str = "chat";
 
-pub type ExtraTools = Arc<dyn Fn(&mut Agent, &str) + Send + Sync>;
+pub type ExtraTools = Arc<dyn Fn(&mut Agent, &Gate) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Gate {
+    pub allow_text: String,
+    pub session: String,
+    pub approvals: Arc<Approvals>,
+    pub stop: Arc<Cancel>,
+}
+
+impl Gate {
+    fn permits(&self, name: &str, args: &Value) -> Result<(), String> {
+        if self.stop.stopped() {
+            return Err("stopped".into());
+        }
+        let cmd = crate::allowlist::command_line(name, args);
+        if crate::allowlist::is_allowed(&self.allow_text, name, &cmd)
+            || self.approvals.pinned(&self.session, name, &cmd)
+        {
+            return Ok(());
+        }
+        let decision = self
+            .approvals
+            .ask_cancellable(&self.session, name, &cmd, args, &self.stop);
+        if !decision.allowed() {
+            return Err(format!(
+                "denied: `{name}`{} was not approved by the user. \
+                 Do not try it again — use a permitted tool, or explain \
+                 what you needed it for.",
+                if cmd.is_empty() {
+                    String::new()
+                } else {
+                    format!(" with `{cmd}`")
+                }
+            ));
+        }
+        if self.stop.stopped() {
+            return Err("stopped".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn gate_tool(
+    agent: &mut Agent,
+    name: &str,
+    description: &str,
+    schema: &Value,
+    gate: &Gate,
+    body: Box<dyn Fn(&Value) -> Result<String, String> + Send + Sync>,
+) -> bool {
+    let gate = gate.clone();
+    let name_owned = name.to_string();
+    let (properties, required) = crate::mcp::schema_parts(schema);
+    agent
+        .tool(name, description, properties, required, move |args: &Value| {
+            match gate.permits(&name_owned, args) {
+                Ok(()) => body(args),
+                Err(denied) => Ok(denied),
+            }
+        })
+        .is_ok()
+}
 
 static EXTRA: std::sync::OnceLock<ExtraTools> = std::sync::OnceLock::new();
 
@@ -43,7 +105,6 @@ fn one(
     schema: Value,
     enabled: Option<&Vec<String>>,
     allow_text: &str,
-    enforce: bool,
     session: &str,
     approvals: &Arc<Approvals>,
     stop: &Arc<Cancel>,
@@ -55,45 +116,19 @@ fn one(
             return false;
         }
     }
-    let gate_for_body = gate_name.clone();
-    let allow_text = allow_text.to_string();
-    let session = session.to_string();
-    let approvals = Arc::clone(approvals);
-    let stop = Arc::clone(stop);
-    let (properties, required) = crate::mcp::schema_parts(&schema);
-    agent
-        .tool(&gate_name, description, properties, required, move |args: &Value| {
-            let gate_name = &gate_for_body;
-            if stop.stopped() {
-                return Ok("stopped".into());
-            }
-            if enforce {
-                let cmd = crate::allowlist::command_line(&gate_name, args);
-                if !crate::allowlist::is_allowed(&allow_text, &gate_name, &cmd)
-                    && !approvals.pinned(&session, &gate_name, &cmd)
-                {
-                    let decision =
-                        approvals.ask_cancellable(&session, &gate_name, &cmd, args, &stop);
-                    if !decision.allowed() {
-                        return Ok(format!(
-                            "denied: `{gate_name}`{} was not approved by the user. \
-                             Do not try it again — use a permitted tool, or explain \
-                             what you needed it for.",
-                            if cmd.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" with `{cmd}`")
-                            }
-                        ));
-                    }
-                }
-            }
-            if stop.stopped() {
-                return Ok("stopped".into());
-            }
-            body(args)
-        })
-        .is_ok()
+    gate_tool(
+        agent,
+        &gate_name,
+        description,
+        &schema,
+        &Gate {
+            allow_text: allow_text.to_string(),
+            session: session.to_string(),
+            approvals: Arc::clone(approvals),
+            stop: Arc::clone(stop),
+        },
+        body,
+    )
 }
 
 pub fn register(
@@ -101,16 +136,22 @@ pub fn register(
     app: &Arc<AppState>,
     enabled: Option<&Vec<String>>,
     allow_text: &str,
-    policy_mode: &str,
     session: &str,
     approvals: Arc<Approvals>,
     stop: Arc<Cancel>,
 ) -> usize {
-    let enforce = !policy_mode.eq_ignore_ascii_case("auto");
     let mut n = 0;
 
     if let Some(extra) = EXTRA.get() {
-        extra(agent, session);
+        extra(
+            agent,
+            &Gate {
+                allow_text: allow_text.to_string(),
+                session: session.to_string(),
+                approvals: Arc::clone(&approvals),
+                stop: Arc::clone(&stop),
+            },
+        );
     }
 
     let a = Arc::clone(app);
@@ -129,7 +170,6 @@ pub fn register(
         }),
         enabled,
         allow_text,
-        enforce,
         session,
         &approvals,
         &stop,
@@ -198,7 +238,6 @@ pub fn register(
         }),
         enabled,
         allow_text,
-        enforce,
         session,
         &approvals,
         &stop,
@@ -277,7 +316,6 @@ pub fn register(
         }),
         enabled,
         allow_text,
-        enforce,
         session,
         &approvals,
         &stop,
@@ -332,7 +370,6 @@ pub fn register(
         }),
         enabled,
         allow_text,
-        enforce,
         session,
         &approvals,
         &stop,
@@ -371,7 +408,6 @@ pub fn register(
         }),
         enabled,
         allow_text,
-        enforce,
         session,
         &approvals,
         &stop,

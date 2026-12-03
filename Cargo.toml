@@ -18,4 +18,5 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 base64 = "0.22"
 sha2 = "0.10"
 libc = "0.2"
+rquickjs = "0.15.0"
 

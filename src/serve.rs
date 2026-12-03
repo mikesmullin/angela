@@ -424,9 +424,6 @@ fn agent_from_body(body: &Value, base: Option<crate::agent_loader::AgentDef>) ->
     if let Some(v) = st("goals") { def.goals = v; }
     if let Some(v) = st("memory") { def.memory = v; }
     if let Some(v) = st("engagement") { def.engagement = v; }
-    if let Some(v) = st("policyMode").or_else(|| st("policy_mode")) {
-        if !v.trim().is_empty() { def.policy_mode = v; }
-    }
     if let Some(v) = st("avatar") { def.avatar = Some(v).filter(|a| !a.trim().is_empty()); }
     if let Some(v) = st("accentColor").or_else(|| st("accent_color")) {
         def.accent_color = crate::agent_loader::normalize_hex(&v);
@@ -443,6 +440,12 @@ fn agent_from_body(body: &Value, base: Option<crate::agent_loader::AgentDef>) ->
         Some(Value::Null) => def.containerfile = String::new(),
         Some(Value::String(s)) => def.containerfile = s.trim().to_string(),
         _ => {}
+    }
+    if let Some(v) = st("isolation") {
+        let t = v.trim().to_ascii_lowercase();
+        if !t.is_empty() {
+            def.isolation = t;
+        }
     }
     match o.get("contextWindow").or_else(|| o.get("context_window")) {
         Some(Value::Null) => def.context_window = None,
@@ -614,6 +617,7 @@ impl Server {
                     st.store.agents().list().iter().map(|a| a.to_json()).collect();
                 let mut mcp_presets = crate::mcp_presets::names();
                 mcp_presets.push(crate::chat_tools::PREFIX.to_string());
+                mcp_presets.push(crate::harness::SANDBOX_SERVER.to_string());
                 mcp_presets.sort();
                 sink.json(
                     200,
@@ -621,6 +625,7 @@ impl Server {
                         "projectRoot": st.project_root,
                         "agents": agents,
                         "engagements": crate::agent_loader::ENGAGEMENTS,
+                        "isolations": ["host", "sandbox"],
                         "mcpPresets": mcp_presets,
                     }),
                 )
@@ -1119,63 +1124,6 @@ impl Server {
                 }
                 sink.end();
                 return;
-            }
-
-            ("POST", "/api/allowlist") => {
-                let body = req.json();
-                let session_id = body
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| {
-                        body.get("tabId")
-                            .and_then(|v| v.as_str())
-                            .and_then(|t| st.tabs.get(t).map(|e| e.session_id))
-                    });
-                let Some(sid) = session_id.filter(|s| st.store.load(s).is_some()) else {
-                    sink.json(404, &json!({ "error": "session not found" }));
-                    return;
-                };
-                let overridden = body
-                    .get("overridden")
-                    .map(crate::session_store::js_truthy)
-                    .unwrap_or(true);
-                let text = body
-                    .get("allowlist")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let mut patch = Map::new();
-                if let Some(mode) = body.get("mode").and_then(|v| v.as_str()) {
-                    let mode = if mode == "unrestricted" {
-                        "unrestricted"
-                    } else {
-                        "allowlist"
-                    };
-                    patch.insert("allowlistMode".into(), json!(mode));
-                }
-                if body.get("allowlist").is_some() && overridden {
-                    patch.insert("allowlist".into(), json!(text));
-                    patch.insert("allowlistSource".into(), json!("ui"));
-                } else if body.get("allowlist").is_some() {
-                    patch.insert("allowlist".into(), Value::Null);
-                    patch.insert("allowlistSource".into(), json!("agent"));
-                }
-                st.store.update_meta(&sid, patch);
-                sink.json(
-                    200,
-                    &json!({
-                        "ok": true,
-                        "sessionId": sid,
-                        "allowlistSource": if overridden { "ui" } else { "agent" },
-                        "overridden": overridden,
-                        "allowlistMode": st.store.load(&sid)
-                            .and_then(|s| s.get("allowlistMode").cloned())
-                            .unwrap_or(json!("allowlist")),
-                        "bytes": text.len(),
-                    }),
-                )
             }
 
             ("POST", path) if path.starts_with("/api/participants/") => {

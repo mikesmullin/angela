@@ -17,7 +17,6 @@ CREATE TABLE IF NOT EXISTS conversation (
     agent_file       TEXT,
     model            TEXT,
     status           TEXT NOT NULL DEFAULT 'ready',
-    policy_mode      TEXT NOT NULL DEFAULT 'ask',
     approve_mode     TEXT,
     allowlist_mode   TEXT,
     allowlist        TEXT,
@@ -79,7 +78,6 @@ CREATE TABLE IF NOT EXISTS agents (
     mcp            TEXT NOT NULL DEFAULT '[]',
     allowlist      TEXT NOT NULL DEFAULT '',
     tools_enabled  TEXT,
-    policy_mode    TEXT NOT NULL DEFAULT 'ask',
     parallel_tools INTEGER NOT NULL DEFAULT 1,
     soul           TEXT NOT NULL DEFAULT '',
     goals          TEXT NOT NULL DEFAULT '',
@@ -92,6 +90,7 @@ CREATE TABLE IF NOT EXISTS agents (
     reasoning_effort TEXT NOT NULL DEFAULT '',
     max_turns      INTEGER,
     containerfile  TEXT NOT NULL DEFAULT '',
+    isolation      TEXT NOT NULL DEFAULT 'host',
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL
 );
@@ -314,6 +313,8 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE agents ADD COLUMN max_turns INTEGER",
         "ALTER TABLE agents ADD COLUMN icon TEXT",
         "ALTER TABLE agents ADD COLUMN containerfile TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE agents ADD COLUMN isolation TEXT NOT NULL DEFAULT 'host'",
+        "UPDATE agents SET isolation = 'sandbox' WHERE containerfile != '' AND isolation = 'host'",
         "ALTER TABLE conversation ADD COLUMN project TEXT",
         "ALTER TABLE conversation ADD COLUMN sandbox TEXT",
         "ALTER TABLE conversation ADD COLUMN worktree TEXT",
@@ -321,6 +322,8 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE conversation ADD COLUMN workspace_root TEXT",
         "ALTER TABLE conversation ADD COLUMN soul_appendage TEXT",
         "ALTER TABLE principal ADD COLUMN location TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE agents DROP COLUMN policy_mode",
+        "ALTER TABLE conversation DROP COLUMN policy_mode",
     ] {
         let _ = conn.execute(stmt, []);
     }

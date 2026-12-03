@@ -85,12 +85,12 @@ fn import_one(store: &ConvStore, legacy: &SessionStore, id: &str) -> Result<usiz
             c.execute(
                 "INSERT INTO conversation
                    (id, ordinal, api_version, kind, title, agent, agent_file, model, status,
-                    policy_mode, approve_mode, allowlist_mode, allowlist, allowlist_source,
+                    approve_mode, allowlist_mode, allowlist, allowlist_source,
                     context_window, mcp, project_root, config, overrides, turns,
                     legacy_format, created_at, updated_at)
                  VALUES (?1, ?2, 'conv/v1', 'conversation', ?3, ?4, ?5, ?6, ?7,
-                         ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                         'jsonl', ?19, ?20)",
+                         ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                         'jsonl', ?18, ?19)",
                 rusqlite::params![
                     id,
                     ord,
@@ -103,7 +103,6 @@ fn import_one(store: &ConvStore, legacy: &SessionStore, id: &str) -> Result<usiz
                         Some(s) => s,
                         None => "ready",
                     },
-                    gs("policyMode").unwrap_or_else(|| "ask".into()),
                     opt_json(&g("approveMode")),
                     gs("allowlistMode"),
                     gs("allowlist"),

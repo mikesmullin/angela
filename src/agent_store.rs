@@ -12,6 +12,7 @@ pub enum AgentError {
     Duplicate(String),
     NotFound(String),
     BadContainerfile(String),
+    BadIsolation(String),
     Db(String),
 }
 
@@ -29,6 +30,7 @@ impl std::fmt::Display for AgentError {
                 f,
                 "\"{p}\" is not an absolute host path — a Containerfile must be one (PLAN55 D1)"
             ),
+            AgentError::BadIsolation(m) => write!(f, "{m}"),
             AgentError::Db(e) => write!(f, "{e}"),
         }
     }
@@ -61,9 +63,9 @@ impl<'a> AgentStore<'a> {
     }
 
     const COLS: &'static str = "id, name, description, model, models, context_window, env, \
-         mcp, allowlist, tools_enabled, policy_mode, parallel_tools, soul, goals, memory, \
+         mcp, allowlist, tools_enabled, parallel_tools, soul, goals, memory, \
          engagement, starters, avatar, accent_color, reasoning_effort, max_turns, icon, \
-         containerfile";
+         containerfile, isolation";
 
     fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDef> {
         Ok(AgentDef {
@@ -87,22 +89,28 @@ impl<'a> AgentStore<'a> {
                     Some(v)
                 }
             }),
-            policy_mode: r.get(10)?,
-            parallel_tools: r.get::<_, i64>(11)? != 0,
-            soul: r.get(12)?,
-            goals: r.get(13)?,
-            memory: r.get(14)?,
-            engagement: r.get(15)?,
+            parallel_tools: r.get::<_, i64>(10)? != 0,
+            soul: r.get(11)?,
+            goals: r.get(12)?,
+            memory: r.get(13)?,
+            engagement: r.get(14)?,
             starters: r
-                .get::<_, Option<String>>(16)?
+                .get::<_, Option<String>>(15)?
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default(),
-            avatar: r.get(17)?,
-            accent_color: r.get(18)?,
-            reasoning_effort: r.get(19)?,
-            max_turns: r.get::<_, Option<i64>>(20)?.map(|v| v as u32),
-            icon: r.get(21)?,
-            containerfile: r.get::<_, String>(22).unwrap_or_default(),
+            avatar: r.get(16)?,
+            accent_color: r.get(17)?,
+            reasoning_effort: r.get(18)?,
+            max_turns: r.get::<_, Option<i64>>(19)?.map(|v| v as u32),
+            icon: r.get(20)?,
+            containerfile: r.get::<_, String>(21).unwrap_or_default(),
+            isolation: {
+                let v: Option<String> = r.get(22)?;
+                match v.as_deref().map(str::trim) {
+                    Some("sandbox") => "sandbox".into(),
+                    _ => "host".into(),
+                }
+            },
             file: None,
         })
     }
@@ -158,6 +166,29 @@ impl<'a> AgentStore<'a> {
         let containerfile = def.containerfile.trim().to_string();
         if !containerfile.is_empty() && !std::path::Path::new(&containerfile).is_absolute() {
             return Err(AgentError::BadContainerfile(containerfile));
+        }
+        let isolation = def.isolation.trim().to_ascii_lowercase();
+        if isolation != "host" && isolation != "sandbox" {
+            return Err(AgentError::BadIsolation(format!(
+                "isolation must be 'host' or 'sandbox' (got {:?})",
+                def.isolation.trim()
+            )));
+        }
+        if isolation == "sandbox" && containerfile.is_empty() {
+            return Err(AgentError::BadIsolation(format!(
+                "agent {name:?} runs with isolation 'sandbox' but has no Containerfile — set an absolute host Containerfile path or switch isolation to 'host'"
+            )));
+        }
+        if isolation == "host" && !containerfile.is_empty() {
+            return Err(AgentError::BadIsolation(format!(
+                "agent {name:?} runs with isolation 'host' but has a Containerfile — a host agent never provisions a sandbox, so clear the Containerfile or switch isolation to 'sandbox'"
+            )));
+        }
+        if isolation == "host" && def.mcp.iter().any(|n| n.trim() == crate::harness::SANDBOX_SERVER) {
+            return Err(AgentError::BadIsolation(format!(
+                "agent {name:?} runs with isolation 'host' but lists the '{}' server — that server only exists inside a sandbox",
+                crate::harness::SANDBOX_SERVER
+            )));
         }
         let engagement = Engagement::parse(&def.engagement).as_str().to_string();
         let accent = def
@@ -219,10 +250,10 @@ impl<'a> AgentStore<'a> {
                         "UPDATE agents SET
                            name = ?1, description = ?2, model = ?3, models = ?4,
                            context_window = ?5, env = ?6, mcp = ?7, allowlist = ?8,
-                           tools_enabled = ?9, policy_mode = ?10, parallel_tools = ?11,
-                           soul = ?12, goals = ?13, memory = ?14, engagement = ?15,
-                           starters = ?16, avatar = ?17, accent_color = ?18,
-                           updated_at = ?19
+                           tools_enabled = ?9, parallel_tools = ?10,
+                           soul = ?11, goals = ?12, memory = ?13, engagement = ?14,
+                           starters = ?15, avatar = ?16, accent_color = ?17,
+                           isolation = ?18, updated_at = ?19
                          WHERE id = ?20",
                         params![
                             name,
@@ -234,7 +265,6 @@ impl<'a> AgentStore<'a> {
                             json_text(&json!(def.mcp)),
                             def.allowlist,
                             tools,
-                            def.policy_mode,
                             def.parallel_tools as i64,
                             def.soul,
                             def.goals,
@@ -243,6 +273,7 @@ impl<'a> AgentStore<'a> {
                             json_text(&json!(def.starters)),
                             def.avatar,
                             accent,
+                            isolation,
                             now,
                             id,
                         ],
@@ -254,11 +285,11 @@ impl<'a> AgentStore<'a> {
                     c.execute(
                         "INSERT INTO agents
                            (name, description, model, models, context_window, env, mcp,
-                            allowlist, tools_enabled, policy_mode, parallel_tools, soul, goals,
-                            memory, engagement, starters, avatar, accent_color,
+                            allowlist, tools_enabled, parallel_tools, soul, goals,
+                            memory, engagement, starters, avatar, accent_color, isolation,
                             created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                                 ?15, ?16, ?17, ?18, ?19, ?19)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                                 ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
                         params![
                             name,
                             def.description,
@@ -269,7 +300,6 @@ impl<'a> AgentStore<'a> {
                             json_text(&json!(def.mcp)),
                             def.allowlist,
                             tools,
-                            def.policy_mode,
                             def.parallel_tools as i64,
                             def.soul,
                             def.goals,
@@ -278,6 +308,7 @@ impl<'a> AgentStore<'a> {
                             json_text(&json!(def.starters)),
                             def.avatar,
                             accent,
+                            isolation,
                             now,
                         ],
                     )
