@@ -65,7 +65,7 @@ impl<'a> AgentStore<'a> {
     const COLS: &'static str = "id, name, description, model, models, context_window, env, \
          mcp, allowlist, tools_enabled, parallel_tools, soul, goals, memory, \
          engagement, starters, avatar, accent_color, reasoning_effort, max_turns, icon, \
-         containerfile, isolation";
+         containerfile, isolation, aliases";
 
     fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDef> {
         Ok(AgentDef {
@@ -111,6 +111,7 @@ impl<'a> AgentStore<'a> {
                     _ => "host".into(),
                 }
             },
+            aliases: r.get::<_, String>(23).unwrap_or_default(),
             file: None,
         })
     }
@@ -253,8 +254,8 @@ impl<'a> AgentStore<'a> {
                            tools_enabled = ?9, parallel_tools = ?10,
                            soul = ?11, goals = ?12, memory = ?13, engagement = ?14,
                            starters = ?15, avatar = ?16, accent_color = ?17,
-                           isolation = ?18, updated_at = ?19
-                         WHERE id = ?20",
+                           isolation = ?18, aliases = ?19, updated_at = ?20
+                         WHERE id = ?21",
                         params![
                             name,
                             def.description,
@@ -274,6 +275,7 @@ impl<'a> AgentStore<'a> {
                             def.avatar,
                             accent,
                             isolation,
+                            def.aliases,
                             now,
                             id,
                         ],
@@ -287,9 +289,9 @@ impl<'a> AgentStore<'a> {
                            (name, description, model, models, context_window, env, mcp,
                             allowlist, tools_enabled, parallel_tools, soul, goals,
                             memory, engagement, starters, avatar, accent_color, isolation,
-                            created_at, updated_at)
+                            aliases, created_at, updated_at)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                                 ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
+                                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20)",
                         params![
                             name,
                             def.description,
@@ -309,6 +311,7 @@ impl<'a> AgentStore<'a> {
                             def.avatar,
                             accent,
                             isolation,
+                            def.aliases,
                             now,
                         ],
                     )

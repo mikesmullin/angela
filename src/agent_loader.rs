@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -31,6 +31,7 @@ pub struct AgentDef {
     pub file: Option<String>,
     pub containerfile: String,
     pub isolation: String,
+    pub aliases: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +86,7 @@ impl Default for AgentDef {
             max_turns: None,
             containerfile: String::new(),
             isolation: "host".into(),
+            aliases: String::new(),
             file: None,
         }
     }
@@ -154,6 +156,7 @@ impl AgentDef {
                 Some(self.containerfile.clone())
             },
             "isolation": self.isolation,
+            "aliases": self.aliases,
             "agentFile": self.file,
         })
     }
@@ -379,6 +382,7 @@ pub fn from_json(name_hint: &str, v: &Value, file: Option<String>) -> AgentDef {
                 "sandbox".into()
             }
         },
+        aliases: s(get("aliases")),
         file,
     };
     let mut seen = Vec::new();
@@ -391,6 +395,53 @@ pub fn from_json(name_hint: &str, v: &Value, file: Option<String>) -> AgentDef {
         }
     });
     def
+}
+
+
+pub fn parse_tool_aliases(text: &str) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((real, alias)) = line.split_once(':') else { continue };
+        let real = real.trim().to_string();
+        let alias = alias.trim().to_string();
+        if real.is_empty() || alias.is_empty() {
+            continue;
+        }
+        let valid = |s: &str| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        if !valid(&real) || !valid(&alias) {
+            continue;
+        }
+        map.entry(real).or_insert(alias);
+    }
+    map
+}
+
+impl AgentDef {
+    pub fn tool_aliases(&self) -> HashMap<String, String> {
+        parse_tool_aliases(&self.aliases)
+    }
+}
+
+pub fn resolve_display(
+    agent: &agl::agent::Agent,
+    aliases: Option<&HashMap<String, String>>,
+    real: &str,
+) -> String {
+    if let Some(aliases) = aliases {
+        if let Some(alias) = aliases.get(real) {
+            if !alias.is_empty() && !agent.tools.contains_key(alias) {
+                return alias.clone();
+            }
+        }
+    }
+    real.to_string()
 }
 
 fn agent_dirs(project_root: &Path) -> Vec<PathBuf> {

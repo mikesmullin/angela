@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS agents (
     max_turns      INTEGER,
     containerfile  TEXT NOT NULL DEFAULT '',
     isolation      TEXT NOT NULL DEFAULT 'host',
+    aliases        TEXT NOT NULL DEFAULT '',
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL
 );
@@ -314,6 +315,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE agents ADD COLUMN icon TEXT",
         "ALTER TABLE agents ADD COLUMN containerfile TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE agents ADD COLUMN isolation TEXT NOT NULL DEFAULT 'host'",
+        "ALTER TABLE agents ADD COLUMN aliases TEXT NOT NULL DEFAULT ''",
         "UPDATE agents SET isolation = 'sandbox' WHERE containerfile != '' AND isolation = 'host'",
         "ALTER TABLE conversation ADD COLUMN project TEXT",
         "ALTER TABLE conversation ADD COLUMN sandbox TEXT",

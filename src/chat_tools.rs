@@ -60,11 +60,23 @@ pub fn gate_tool(
     gate: &Gate,
     body: Box<dyn Fn(&Value) -> Result<String, String> + Send + Sync>,
 ) -> bool {
+    gate_tool_gated(agent, name, name, description, schema, gate, body)
+}
+
+pub fn gate_tool_gated(
+    agent: &mut Agent,
+    display: &str,
+    gate_name: &str,
+    description: &str,
+    schema: &Value,
+    gate: &Gate,
+    body: Box<dyn Fn(&Value) -> Result<String, String> + Send + Sync>,
+) -> bool {
     let gate = gate.clone();
-    let name_owned = name.to_string();
+    let name_owned = gate_name.to_string();
     let (properties, required) = crate::mcp::schema_parts(schema);
     agent
-        .tool(name, description, properties, required, move |args: &Value| {
+        .tool(display, description, properties, required, move |args: &Value| {
             match gate.permits(&name_owned, args) {
                 Ok(()) => body(args),
                 Err(denied) => Ok(denied),
@@ -108,16 +120,19 @@ fn one(
     session: &str,
     approvals: &Arc<Approvals>,
     stop: &Arc<Cancel>,
+    aliases: Option<&std::collections::HashMap<String, String>>,
     body: Box<dyn Fn(&Value) -> Result<String, String> + Send + Sync>,
 ) -> bool {
     let gate_name = tool_name(tool);
+    let display = crate::agent_loader::resolve_display(agent, aliases, &gate_name);
     if let Some(list) = enabled {
-        if !list.iter().any(|e| e == &gate_name) {
+        if !list.iter().any(|e| e == &gate_name || e == &display) {
             return false;
         }
     }
-    gate_tool(
+    gate_tool_gated(
         agent,
+        &display,
         &gate_name,
         description,
         &schema,
@@ -139,6 +154,7 @@ pub fn register(
     session: &str,
     approvals: Arc<Approvals>,
     stop: Arc<Cancel>,
+    aliases: Option<&std::collections::HashMap<String, String>>,
 ) -> usize {
     let mut n = 0;
 
@@ -173,6 +189,7 @@ pub fn register(
         session,
         &approvals,
         &stop,
+        aliases,
         Box::new(move |args: &Value| {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
             let now = std::time::SystemTime::now()
@@ -241,6 +258,7 @@ pub fn register(
         session,
         &approvals,
         &stop,
+        aliases,
         Box::new(move |args: &Value| {
             let id = args.get("sessionId").and_then(Value::as_str).unwrap_or("").trim();
             if id.is_empty() {
@@ -319,6 +337,7 @@ pub fn register(
         session,
         &approvals,
         &stop,
+        aliases,
         Box::new(move |args: &Value| {
             let s = |k: &str| args.get(k).and_then(Value::as_str).map(|v| v.trim().to_string());
             let created = a
@@ -373,6 +392,7 @@ pub fn register(
         session,
         &approvals,
         &stop,
+        aliases,
         Box::new(move |args: &Value| {
             let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
             let sid = s("sessionId");
@@ -411,6 +431,7 @@ pub fn register(
         session,
         &approvals,
         &stop,
+        aliases,
         Box::new(move |args: &Value| {
             let id = args.get("sessionId").and_then(Value::as_str).unwrap_or("").trim();
             if id.is_empty() {

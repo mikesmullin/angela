@@ -420,6 +420,7 @@ fn agent_from_body(body: &Value, base: Option<crate::agent_loader::AgentDef>) ->
     if let Some(v) = list("models") { def.models = v; }
     if let Some(v) = list("mcp") { def.mcp = v; }
     if let Some(v) = st("allowlist") { def.allowlist = v; }
+    if let Some(v) = st("aliases") { def.aliases = v; }
     if let Some(v) = st("soul").or_else(|| st("system")) { def.soul = v; }
     if let Some(v) = st("goals") { def.goals = v; }
     if let Some(v) = st("memory") { def.memory = v; }

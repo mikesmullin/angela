@@ -495,13 +495,21 @@ pub fn run(
 }
 
 
-pub fn available(agent: &Agent, allow_text: &str) -> BTreeMap<String, (String, String)> {
+pub fn available(
+    agent: &Agent,
+    allow_text: &str,
+    aliases: Option<&std::collections::HashMap<String, String>>,
+) -> BTreeMap<String, (String, String)> {
+    let reverse: std::collections::HashMap<String, String> = aliases
+        .map(|m| m.iter().map(|(real, alias)| (alias.clone(), real.clone())).collect())
+        .unwrap_or_default();
     let mut out = BTreeMap::new();
     for (name, tool) in &agent.tools {
-        if name == TOOL_NAME {
+        let real = reverse.get(name).map(String::as_str).unwrap_or(name.as_str());
+        if real == TOOL_NAME {
             continue;
         }
-        if !allowlist::matches_tool(allow_text, name) {
+        if !allowlist::matches_tool(allow_text, real) {
             continue;
         }
         let blurb = tool
@@ -543,13 +551,15 @@ pub fn register(
     session: &str,
     approvals: Arc<Approvals>,
     stop: Arc<Cancel>,
+    aliases: Option<&std::collections::HashMap<String, String>>,
 ) {
+    let display = crate::agent_loader::resolve_display(agent, aliases, TOOL_NAME);
     if let Some(list) = enabled {
-        if !list.iter().any(|e| e == TOOL_NAME) {
+        if !list.iter().any(|e| e == TOOL_NAME || e == &display) {
             return;
         }
     }
-    let available = available(agent, allow_text);
+    let available = available(agent, allow_text, aliases);
     if available.is_empty() {
         return;
     }
@@ -566,6 +576,7 @@ pub fn register(
     let allow_text = allow_text.to_string();
     let session = session.to_string();
     let gate = TOOL_NAME.to_string();
+    let display_name = display.clone();
 
     let schema = json!({
         "type": "object",
@@ -583,7 +594,7 @@ pub fn register(
     });
     let (properties, required) = crate::mcp::schema_parts(&schema);
 
-    let _ = agent.tool(TOOL_NAME, &description, properties, required, move |args: &Json| {
+    let _ = agent.tool(&display, &description, properties, required, move |args: &Json| {
         if stop.stopped() {
             return Ok("stopped".into());
         }
@@ -593,7 +604,7 @@ pub fn register(
             let decision = approvals.ask_cancellable(&session, &gate, "", args, &stop);
             if !decision.allowed() {
                 return Ok(format!(
-                    "denied: `{gate}` was not approved by the user. Do not try it again."
+                    "denied: `{display_name}` was not approved by the user. Do not try it again."
                 ));
             }
         }
