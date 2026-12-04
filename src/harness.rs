@@ -205,6 +205,65 @@ impl McpPool {
             if let Ok(s) = s { s.close(); }
         }
     }
+
+    fn name_prefixes(name: &str) -> (String, String) {
+        (format!("{name}::"), format!("{name}:"))
+    }
+
+    /// True when the pool holds a live connection for this server name —
+    /// under any root (`{name}::<root>`) or sandbox (`{name}:sandbox:<x>`).
+    pub fn is_connected(&self, name: &str) -> bool {
+        let (host, sandbox) = Self::name_prefixes(name);
+        self.servers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, result)| {
+                (key.starts_with(&host) || key.starts_with(&sandbox))
+                    && result.as_ref().map(|s| s.is_running()).unwrap_or(false)
+            })
+    }
+
+    /// Close and drop every pooled connection for this server name.
+    /// Returns how many were closed.
+    pub fn disconnect(&self, name: &str) -> usize {
+        let (host, sandbox) = Self::name_prefixes(name);
+        let mut servers = self.servers.lock().unwrap();
+        let keys: Vec<String> = servers
+            .keys()
+            .filter(|k| k.starts_with(&host) || k.starts_with(&sandbox))
+            .cloned()
+            .collect();
+        let mut closed = 0;
+        for key in keys {
+            if let Some(result) = servers.remove(&key) {
+                if let Ok(s) = result {
+                    s.close();
+                    closed += 1;
+                }
+            }
+        }
+        closed
+    }
+
+    /// Connect (or reuse) the host-pool connection for a preset name.
+    pub fn connect_preset(
+        &self,
+        name: &str,
+        file_root: &std::path::Path,
+    ) -> Result<(), String> {
+        self.get_or_connect(
+            &format!("{name}::{}", file_root.display()),
+            &Cancel::never(),
+            || {
+                let spec = mcp_presets::preset(name, file_root)
+                    .ok_or_else(|| format!("unknown or uninstalled MCP preset `{name}`"))?;
+                McpServer::connect(&spec, CONNECT_TIMEOUT)
+                    .map_err(|e| format!("MCP `{name}`: {e}"))
+            },
+        )
+        .map(|_| ())
+    }
 }
 
 fn file_root_for(store: &ConvStore, session_id: &str, project_root: &std::path::Path) -> std::path::PathBuf {

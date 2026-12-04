@@ -23,6 +23,28 @@ pub fn names() -> Vec<String> {
         .map(|(name, _)| name).collect()
 }
 
+/// What the UI needs to know about each configured server.
+pub struct PresetInfo {
+    pub name: String,
+    pub description: String,
+    pub disabled: bool,
+}
+
+pub fn all() -> Vec<PresetInfo> {
+    servers()
+        .into_iter()
+        .map(|(name, v)| PresetInfo {
+            description: v
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            disabled: v.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            name,
+        })
+        .collect()
+}
+
 fn expand(value: &str, root: &Path) -> String {
     let mut s = value.replace("${projectRoot}", &root.to_string_lossy());
     while let Some(start) = s.find("${env:") {
