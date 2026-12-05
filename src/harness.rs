@@ -303,6 +303,7 @@ pub struct TurnRequest {
     pub new_session: bool,
     pub session_id: Option<String>,
     pub from: Option<String>,
+    pub reply_to: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1291,6 +1292,18 @@ pub fn run_round(
         },
     );
 
+    let roster = store.participants(&conv);
+    let direct_pid = req
+        .reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .and_then(|h| {
+            roster
+                .iter()
+                .find(|p| p.is_agent() && p.active && p.handle.eq_ignore_ascii_case(h))
+                .map(|p| p.id)
+        });
     let item_id = store.queue_push(
         &conv,
         &content,
@@ -1299,7 +1312,7 @@ pub fn run_round(
         req.model.as_deref().unwrap_or_default(),
         &req.tab_id,
     );
-    let slot_specs = round_slot_specs(store, &conv, def);
+    let slot_specs = round_slot_specs(store, &conv, def, direct_pid);
     let mut held_slots: std::collections::HashMap<String, std::sync::Arc<agl::queue::Permit>> =
         std::collections::HashMap::new();
     match queue_wait(
@@ -1365,8 +1378,6 @@ pub fn run_round(
         },
     }));
 
-    let roster = store.participants(&conv);
-
     let header = store.effective_session(&conv).and_then(|v| v.get("effective").cloned()).unwrap_or(Value::Null);
 
     if !roster.iter().any(|p| p.is_agent() && p.active) {
@@ -1404,13 +1415,18 @@ pub fn run_round(
         "projectRoot": project_root,
     }));
 
-    let invites: Vec<(i64, crate::group::Invite)> = if routing == "lead" {
-        lead_assignment(store, rt, &stop.switch, &conv, &roster, &content, emit)
-            .into_iter()
-            .map(|pid| (pid, crate::group::Invite::Mentioned))
-            .collect()
-    } else {
-        classify(store, &roster, &content, emit)
+    let invites: Vec<(i64, crate::group::Invite)> = match direct_pid {
+        Some(pid) => vec![(pid, crate::group::Invite::Mentioned)],
+        None => {
+            if routing == "lead" {
+                lead_assignment(store, rt, &stop.switch, &conv, &roster, &content, emit)
+                    .into_iter()
+                    .map(|pid| (pid, crate::group::Invite::Mentioned))
+                    .collect()
+            } else {
+                classify(store, &roster, &content, emit)
+            }
+        }
     };
     let mut responders: Vec<i64> = invites.iter().map(|(pid, _)| *pid).collect();
     let mut round_index: i64 = 0;
@@ -1433,7 +1449,9 @@ pub fn run_round(
             let Some(me) = roster.iter().find(|p| p.id == pid).cloned() else { continue };
             let reply_required = round_index == 0;
             let how = if round_index == 0 {
-                if crate::group::mentions(&content).contains(&me.handle) {
+                if direct_pid == Some(me.id) {
+                    "The user sent you a direct reply; you are the only participant answering this turn."
+                } else if crate::group::mentions(&content).contains(&me.handle) {
                     "The user directly addressed you."
                 } else {
                     "The conversation picked you to answer the user's message."
@@ -1612,11 +1630,14 @@ pub fn run_round(
     Ok(())
 }
 
-fn round_slot_specs(store: &ConvStore, conv: &str, def: &AgentDef) -> Vec<String> {
+fn round_slot_specs(store: &ConvStore, conv: &str, def: &AgentDef, only: Option<i64>) -> Vec<String> {
     let header = store.effective_session(conv).and_then(|v| v.get("effective").cloned()).unwrap_or(Value::Null);
     let agents = store.agents();
     let mut out: Vec<String> = Vec::new();
     for me in store.agent_participants(conv) {
+        if only.is_some_and(|pid| me.id != pid) {
+            continue;
+        }
         let pdef = me
             .agent_name
             .as_deref()

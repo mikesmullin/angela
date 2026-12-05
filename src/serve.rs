@@ -1063,6 +1063,7 @@ impl Server {
                         .unwrap_or(false),
                     session_id: sv("sessionId"),
                     from: sv("from"),
+                    reply_to: sv("replyTo"),
                 };
                 if !crate::group::mentions(&turn.content).is_empty() {
                     match harness::resolve_session(&st.store, &st.tabs, &turn) {
