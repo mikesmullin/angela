@@ -17,6 +17,7 @@ pub const CAPABILITIES: &[&str] = &[
     "pr.merge",
     "job.manage",
     "job.trigger",
+    "inbox.manage",
     "mcp.manage",
 ];
 
