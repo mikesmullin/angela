@@ -107,6 +107,7 @@ pub fn should_speak(
         ca_file: None,
         api: None,
         compat: None,
+        headers: Vec::new(),
     }) {
         Ok(c) => c,
         Err(e) => return quiet(e.to_string()),

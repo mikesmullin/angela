@@ -23,6 +23,9 @@ pub struct AppState {
     pub queues: crate::queue::Queues,
     pub queue_sender: Option<QueueSender>,
     pub seat_sender: Option<SeatSender>,
+    /// aigw gateway client; `None` (the default, `AIGW_URL` unset) keeps the
+    /// legacy path — completions resolve through agl config as before.
+    pub aigw: Option<std::sync::Arc<crate::aigw::Aigw>>,
 }
 
 pub type PromptSender = std::sync::Arc<dyn Fn(&str, String, String, String) + Send + Sync>;
@@ -82,6 +85,7 @@ impl AppState {
             queues: crate::queue::Queues::new(),
             queue_sender: None,
             seat_sender: None,
+            aigw: crate::aigw::from_env(),
         })
     }
 }
@@ -417,7 +421,7 @@ fn agent_from_body(body: &Value, base: Option<crate::agent_loader::AgentDef>) ->
     if let Some(v) = st("description") { def.description = v; }
     if let Some(v) = st("model") { def.model = v; }
     if let Some(v) = st("reasoningEffort") { def.reasoning_effort = v; }
-    if let Some(v) = list("models") { def.models = v; }
+    if let Some(v) = o.get("models") { def.models = crate::agent_loader::model_deps(Some(v)); }
     if let Some(v) = list("mcp") { def.mcp = v; }
     if let Some(v) = st("allowlist") { def.allowlist = v; }
     if let Some(v) = st("aliases") { def.aliases = v; }

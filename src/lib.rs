@@ -1,5 +1,6 @@
 pub mod agent_loader;
 pub mod agent_store;
+pub mod aigw;
 pub mod approvals;
 pub mod cancel;
 pub mod chat_tools;

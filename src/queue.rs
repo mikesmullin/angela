@@ -9,6 +9,10 @@ pub const REASON_GATE: &str = "waiting for the session's workspace root and work
 pub const REASON_TURN: &str = "waiting for the current turn";
 pub const REASON_AHEAD_ONE: &str = "waiting for the message ahead";
 pub const REASON_STARTING: &str = "starting";
+/// Drain-then-swap hold (gateway mode): another session's runnable work is
+/// draining on the already-running model; this item waits so no preset swap
+/// is initiated while runnable work remains (PLAN Phase 4.18).
+pub const REASON_SWAP: &str = "waiting: running model serves another session";
 
 pub enum Start {
     Won(Vec<std::sync::Arc<agl::queue::Permit>>),

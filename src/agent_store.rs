@@ -73,7 +73,7 @@ impl<'a> AgentStore<'a> {
             name: r.get(1)?,
             description: r.get(2)?,
             model: r.get(3)?,
-            models: parse_list(r.get(4)?),
+            models: crate::agent_loader::model_deps_from_json_text(r.get(4)?),
             context_window: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
             env: r
                 .get::<_, Option<String>>(6)?

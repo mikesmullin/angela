@@ -295,6 +295,161 @@ fn sandbox_rpc_url(sandbox: &str) -> String {
 
 pub const DEFAULT_MODEL: &str = "llama-server:default";
 
+/// Default model ref: the catalog `default` when aigw is configured (PLAN
+/// Phase 4.17 — the catalog is the single source), else the legacy constant.
+fn default_model(app: &crate::serve::AppState) -> String {
+    app.aigw
+        .as_ref()
+        .and_then(|a| a.default_model())
+        .filter(|m| !m.trim().is_empty() && m != "default")
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+}
+
+/// Normalize a model ref in gateway mode: `default`/empty resolves to the
+/// catalog default (agl's factory would resolve `default` from the agl
+/// config — the wrong source in gateway mode).
+fn normalize_ref(app: &crate::serve::AppState, m: String) -> String {
+    if app.aigw.is_none() {
+        return m;
+    }
+    if m.trim().is_empty() || m.trim() == "default" {
+        return default_model(app);
+    }
+    m
+}
+
+/// The refs a turn may use — the completion model plus every dep's ref and
+/// fallbacks. aigw's retention gate protects the presets an active turn
+/// lists (PLAN Phase 3.13 layer 3).
+fn turn_models(model: &str, deps: &[crate::agent_loader::ModelDep]) -> Vec<String> {
+    let mut out = vec![model.to_string()];
+    for d in deps {
+        for r in std::iter::once(&d.reference).chain(d.fallbacks.iter()) {
+            if !out.iter().any(|x| x == r) {
+                out.push(r.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Completion preference chain: the matching dep's chain (reference +
+/// fallbacks — what aigw should honor under turn affinity), else the bare
+/// ref.
+fn completion_prefs(def: &AgentDef, model: &str) -> Vec<String> {
+    def.models
+        .iter()
+        .find(|d| d.reference == model)
+        .map(|d| d.prefs())
+        .unwrap_or_else(|| vec![model.to_string()])
+}
+
+/// Gateway factory extras: aigw proxy URL + CA + api key (https only — agl
+/// refuses https without one) + the metadata headers (PLAN Phase 3.12).
+/// `None` in legacy mode.
+fn gateway_factory(
+    app: &crate::serve::AppState,
+    session: &str,
+    turn: &str,
+    agent: &str,
+    prefs: &[String],
+) -> Option<(String, Option<String>, Option<String>, Vec<(String, String)>)> {
+    let aigw = app.aigw.as_ref()?;
+    let headers = vec![
+        ("x-aigw-session".to_string(), session.to_string()),
+        ("x-aigw-turn".to_string(), turn.to_string()),
+        ("x-aigw-agent".to_string(), agent.to_string()),
+        ("x-aigw-model".to_string(), prefs.join("|")),
+    ];
+    let key = aigw
+        .url()
+        .starts_with("https")
+        .then(|| aigw.api_key().to_string());
+    Some((
+        aigw.url().to_string(),
+        aigw.ca_file().map(String::from),
+        key,
+        headers,
+    ))
+}
+
+/// True when this item should hold dispatch: a local dep is not up, starting
+/// it would displace a running preset (the port-sharing convention for
+/// VRAM-exclusive models), and another session's queue head is fully
+/// servable. Running models drain first; swaps happen only when no runnable
+/// item remains (PLAN Phase 4.18 drain-then-swap).
+pub fn swap_hold(
+    store: &ConvStore,
+    gw: &crate::aigw::Aigw,
+    session_id: &str,
+    deps: &[crate::agent_loader::ModelDep],
+) -> bool {
+    let aliases = crate::agent_loader::local_dep_aliases(deps);
+    if aliases.is_empty() || aliases.iter().all(|a| gw.is_ready(a)) {
+        return false;
+    }
+    if !gw.would_displace(&aliases) {
+        return false;
+    }
+    other_head_servable(store, gw, session_id)
+}
+
+/// True when another session's queue head has all its local deps up (it is
+/// servable without a start/swap). `queue_all()` is ordered by
+/// (conversation, seq), so the first row per session is that head.
+/// Gateway ordering internals — exposed for integration tests.
+pub fn other_head_servable(store: &ConvStore, gw: &crate::aigw::Aigw, own: &str) -> bool {
+    let agents = store.agents();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for row in store.queue_all() {
+        let Some(sid) = row.get("sessionId").and_then(Value::as_str) else {
+            continue;
+        };
+        if sid == own || !seen.insert(sid.to_string()) {
+            continue;
+        }
+        let deps = row
+            .get("agent")
+            .and_then(Value::as_str)
+            .and_then(|n| agents.get(n))
+            .map(|d| d.models)
+            .unwrap_or_default();
+        let aliases = crate::agent_loader::local_dep_aliases(&deps);
+        if aliases.iter().all(|a| gw.is_ready(a)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Union of the dep lists of a round's agent participants — what the queued
+/// round item needs across all its responders.
+fn round_deps(
+    store: &ConvStore,
+    conv: &str,
+    def: &AgentDef,
+    only: Option<i64>,
+) -> Vec<crate::agent_loader::ModelDep> {
+    let agents = store.agents();
+    let mut out: Vec<crate::agent_loader::ModelDep> = Vec::new();
+    for me in store.agent_participants(conv) {
+        if only.is_some_and(|pid| me.id != pid) {
+            continue;
+        }
+        let pdef = me
+            .agent_name
+            .as_deref()
+            .and_then(|n| agents.get(n))
+            .unwrap_or_else(|| def.clone());
+        for d in &pdef.models {
+            if !out.iter().any(|x| x.reference == d.reference) {
+                out.push(d.clone());
+            }
+        }
+    }
+    out
+}
+
 pub struct TurnRequest {
     pub tab_id: String,
     pub content: String,
@@ -727,6 +882,8 @@ fn queue_wait(
     check: &dyn Fn(&Value) -> Result<(), String>,
     bump: &dyn Fn(),
     slots: &[String],
+    deps: &[crate::agent_loader::ModelDep],
+    gw: Option<&crate::aigw::Aigw>,
     sleep: impl Fn(Duration),
     tick: Duration,
 ) -> QueueOutcome {
@@ -745,13 +902,23 @@ fn queue_wait(
                 false
             }
         };
-        let reason = crate::queue::reason(store, queues, session_id, item_id, gate_ok, slots);
+        // Drain-then-swap (gateway mode only): hold while this item needs a
+        // displacement start and another session's head is servable.
+        let held = gate_ok
+            && gw.is_some()
+            && deps.iter().any(|d| d.is_local())
+            && swap_hold(store, gw.unwrap(), session_id, deps);
+        let reason = if held {
+            crate::queue::REASON_SWAP.to_string()
+        } else {
+            crate::queue::reason(store, queues, session_id, item_id, gate_ok, slots)
+        };
         if last_reason.as_deref() != Some(reason.as_str()) {
             store.queue_set_reason(session_id, item_id, &reason);
             bump();
             last_reason = Some(reason);
         }
-        if gate_ok {
+        if gate_ok && !held {
             match queues.try_start(store, session_id, item_id, slots) {
                 crate::queue::Start::Won(permits) => {
                     bump();
@@ -795,12 +962,16 @@ pub fn run_turn(
     if content.is_empty() {
         return Err(TurnError::EmptyContent);
     }
-    let model = Some(def.model.clone()).filter(|m| !m.trim().is_empty())
-        .or_else(|| req.model.clone().filter(|m| !m.trim().is_empty()))
-        .or_else(|| req.session_id.as_deref().and_then(|id| store.effective_session(id).and_then(|v| v.get("effective").cloned()))
-            .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
-            .filter(|m| !m.trim().is_empty()))
-        .unwrap_or_else(|| DEFAULT_MODEL.into());
+    let model = normalize_ref(
+        app,
+        Some(def.model.clone())
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| req.model.clone().filter(|m| !m.trim().is_empty()))
+            .or_else(|| req.session_id.as_deref().and_then(|id| store.effective_session(id).and_then(|v| v.get("effective").cloned()))
+                .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
+                .filter(|m| !m.trim().is_empty()))
+            .unwrap_or_else(|| default_model(app)),
+    );
     let session_id = resolve_session(store, tabs, &req)?;
     emit(&json!({ "type": "session", "tabId": req.tab_id, "sessionId": session_id }));
 
@@ -822,7 +993,19 @@ pub fn run_turn(
         &model,
         &req.tab_id,
     );
-    let slot_specs = vec![agl::agent::queue_spec(&model)];
+    // Gateway mode: pin this turn's local deps against the queue (refcount
+    // across queued+active turns, PLAN Q8). The scope ends announced turns
+    // and releases the pins on every exit path.
+    let mut scope = app.aigw.as_ref().map(|a| {
+        crate::aigw::TurnScope::pin(a.clone(), crate::agent_loader::local_dep_aliases(&def.models))
+    });
+    let slot_specs = if app.aigw.is_some() {
+        // aigw enforces concurrency authoritatively (PLAN Phase 3.13); the
+        // chat-side agl::queue permits are redundant in gateway mode.
+        Vec::new()
+    } else {
+        vec![agl::agent::queue_spec(&model)]
+    };
     let mut held_slots: std::collections::HashMap<String, std::sync::Arc<agl::queue::Permit>> =
         std::collections::HashMap::new();
     match queue_wait(
@@ -838,6 +1021,8 @@ pub fn run_turn(
             }
         },
         &slot_specs,
+        &def.models,
+        app.aigw.as_deref(),
         |_| std::thread::sleep(Duration::from_millis(250)),
         Duration::from_millis(250),
     ) {
@@ -895,6 +1080,42 @@ pub fn run_turn(
         me.as_ref().map(|p| p.id),
         0,
     );
+
+    // Gateway mode: announce the turn (aigw's retention gate protects the
+    // models an active turn lists), then bring up local deps. Q9: a required
+    // dep that fails to start fails the turn; `optional: true` deps are
+    // surfaced and skipped.
+    if let (Some(aigw), Some(scope)) = (app.aigw.as_ref(), scope.as_mut()) {
+        scope.announce(&session_id, &mark.id, &turn_models(&model, &def.models));
+        let (_ok, errs) = aigw.ensure_all(&def.models);
+        let mut failed: Vec<String> = Vec::new();
+        for (alias, msg) in &errs {
+            let required = def.models.iter().any(
+                |d| d.local_alias().as_deref() == Some(alias.as_str()) && !d.optional,
+            );
+            if required {
+                failed.push(format!("{alias}: {msg}"));
+            } else {
+                let text = format!("optional model dep {alias} failed to start — {msg}");
+                let _ = store.append_event(
+                    &session_id,
+                    NewEvent::new("error", json!({ "message": text })),
+                );
+                emit(&json!({ "type": "card", "card": { "kind": "error", "text": text, "visible": true } }));
+            }
+        }
+        if !failed.is_empty() {
+            let msg = format!("required model deps failed to start — {}", failed.join("; "));
+            store.set_status(&session_id, "error");
+            let _ = store.append_event(
+                &session_id,
+                NewEvent::new("error", json!({ "message": msg })),
+            );
+            emit(&json!({ "type": "card", "card": { "kind": "error", "text": msg, "visible": true } }));
+            emit(&json!({ "type": "done", "ok": false, "error": msg, "sessionId": session_id }));
+            return Err(TurnError::Agent(msg));
+        }
+    }
 
     if let Some(p) = me.clone() {
         let roster = vec![p];
@@ -979,7 +1200,7 @@ pub fn run_turn(
         .as_ref()
         .map(|t| t.prompt.clone())
         .unwrap_or_else(|| content.clone());
-    let mut agent = Agent::factory(Factory {
+    let mut factory = Factory {
         model: Some(model.clone()),
         slot: held_slots.get(&agl::agent::queue_spec(&model)).cloned(),
         reasoning_effort: turn_reasoning(def),
@@ -992,8 +1213,17 @@ pub fn run_turn(
             move |msg| crate::media::with_images(&root, msg)
         })),
         ..Default::default()
-    })
-    .map_err(|e| TurnError::Agent(e.to_string()))?;
+    };
+    if let Some((proxy, ca, key, headers)) =
+        gateway_factory(app, &session_id, &mark.id, &def.name, &completion_prefs(def, &model))
+    {
+        factory.proxy = Some(proxy);
+        factory.ca_file = ca;
+        factory.api_key = key;
+        factory.headers = Some(headers);
+    }
+    let mut agent = Agent::factory(factory)
+        .map_err(|e| TurnError::Agent(e.to_string()))?;
     match &task {
         Some(t) => {
             for msg in &t.context {
@@ -1312,7 +1542,18 @@ pub fn run_round(
         req.model.as_deref().unwrap_or_default(),
         &req.tab_id,
     );
-    let slot_specs = round_slot_specs(store, &conv, def, direct_pid);
+    // Gateway mode: pin the round's union of local deps against the queue
+    // (PLAN Q8); each participant announces its own turn into the scope.
+    let round_dep_list = round_deps(store, &conv, def, direct_pid);
+    let mut scope = app.aigw.as_ref().map(|a| {
+        crate::aigw::TurnScope::pin(a.clone(), crate::agent_loader::local_dep_aliases(&round_dep_list))
+    });
+    let slot_specs = if app.aigw.is_some() {
+        // aigw enforces concurrency authoritatively (PLAN Phase 3.13).
+        Vec::new()
+    } else {
+        round_slot_specs(store, &conv, def, direct_pid)
+    };
     let mut held_slots: std::collections::HashMap<String, std::sync::Arc<agl::queue::Permit>> =
         std::collections::HashMap::new();
     match queue_wait(
@@ -1328,6 +1569,8 @@ pub fn run_round(
             }
         },
         &slot_specs,
+        &round_dep_list,
+        app.aigw.as_deref(),
         |_| std::thread::sleep(Duration::from_millis(250)),
         Duration::from_millis(250),
     ) {
@@ -1419,7 +1662,7 @@ pub fn run_round(
         Some(pid) => vec![(pid, crate::group::Invite::Mentioned)],
         None => {
             if routing == "lead" {
-                lead_assignment(store, rt, &stop.switch, &conv, &roster, &content, emit)
+                lead_assignment(app, store, rt, &stop.switch, &conv, &roster, &content, emit)
                     .into_iter()
                     .map(|pid| (pid, crate::group::Invite::Mentioned))
                     .collect()
@@ -1476,9 +1719,13 @@ pub fn run_round(
             let participant_def = me.agent_name.as_deref()
                 .and_then(|name| store.agents().get(name))
                 .unwrap_or_else(|| def.clone());
-            let model = Some(participant_def.model.clone()).filter(|m| !m.trim().is_empty())
-                .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from).filter(|m| !m.trim().is_empty()))
-                .unwrap_or_else(|| DEFAULT_MODEL.into());
+            let model = normalize_ref(
+                app,
+                Some(participant_def.model.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from).filter(|m| !m.trim().is_empty()))
+                    .unwrap_or_else(|| default_model(app)),
+            );
             let mark = TurnMark::new(&me.handle, Some(me.id), round_index);
 
             if round_index == 0
@@ -1529,7 +1776,7 @@ pub fn run_round(
             }
             let reply = match run_participant(
                 app, store, rt, &stop.switch, approvals, &servers, &participant_def, &conv, &me,
-                &task, &model, &held_slots, &mark, emit,
+                &task, &model, &held_slots, scope.as_mut(), &mark, emit,
             ) {
                 Ok(r) => r,
                 Err(TurnError::Stopped) => break 'rounds crate::group::Settled::Stopped,
@@ -1680,6 +1927,7 @@ fn run_participant(
     task: &crate::group::Task,
     model: &str,
     held_slots: &std::collections::HashMap<String, std::sync::Arc<agl::queue::Permit>>,
+    scope: Option<&mut crate::aigw::TurnScope>,
     mark: &TurnMark,
     emit: &mut dyn FnMut(&Value) -> bool,
 ) -> Result<String, TurnError> {
@@ -1696,7 +1944,34 @@ fn run_participant(
     } else {
         task.system_prompt.clone()
     };
-    let mut agent = Agent::factory(Factory {
+    // Gateway mode: ensure this participant's local deps, announce the turn,
+    // and route the completion through aigw with metadata headers. Q9:
+    // a required-dep failure skips this participant with the error surfaced;
+    // `optional: true` deps are surfaced and skipped.
+    let mut gw_opts = None;
+    if let Some(aigw) = app.aigw.as_ref() {
+        let (_ok, errs) = aigw.ensure_all(&def.models);
+        let mut failed: Option<String> = None;
+        for (alias, msg) in &errs {
+            let required = def
+                .models
+                .iter()
+                .any(|d| d.local_alias().as_deref() == Some(alias.as_str()) && !d.optional);
+            if required && failed.is_none() {
+                failed = Some(format!("required model dep {alias} failed to start — {msg}"));
+            } else if !required {
+                emit(&json!({ "type": "card", "card": { "kind": "error", "text": format!("optional model dep {alias}: {msg}"), "visible": true } }));
+            }
+        }
+        if let Some(msg) = failed {
+            return Err(TurnError::Agent(msg));
+        }
+        if let Some(scope) = scope {
+            scope.announce(conv, &mark.id, &turn_models(model, &def.models));
+        }
+        gw_opts = gateway_factory(app, conv, &mark.id, &def.name, &completion_prefs(def, model));
+    }
+    let mut factory = Factory {
         model: Some(model.to_string()),
         slot: held_slots.get(&agl::agent::queue_spec(model)).cloned(),
         reasoning_effort: turn_reasoning(def),
@@ -1709,8 +1984,15 @@ fn run_participant(
             move |msg| crate::media::with_images(&root, msg)
         })),
         ..Default::default()
-    })
-    .map_err(|e| TurnError::Agent(e.to_string()))?;
+    };
+    if let Some((proxy, ca, key, headers)) = gw_opts {
+        factory.proxy = Some(proxy);
+        factory.ca_file = ca;
+        factory.api_key = key;
+        factory.headers = Some(headers);
+    }
+    let mut agent = Agent::factory(factory)
+        .map_err(|e| TurnError::Agent(e.to_string()))?;
     for msg in &task.context {
         agent.push_context(crate::media::with_images(&store.project_root, msg.clone()));
     }
@@ -1836,6 +2118,7 @@ fn run_participant(
 }
 
 fn lead_assignment(
+    app: &Arc<crate::serve::AppState>,
     store: &ConvStore,
     rt: &tokio::runtime::Runtime,
     stop: &Cancel,
@@ -1861,19 +2144,41 @@ fn lead_assignment(
         roster,
         content,
     );
-    let model = lead
-        .model
-        .clone()
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from))
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MODEL.into());
-    let routed = Agent::factory(Factory {
+    let model = normalize_ref(
+        app,
+        lead
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from))
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| default_model(app)),
+    );
+    // Gateway mode: the routing completion goes through aigw too, stamped
+    // with session/turn/agent metadata (no dep lifecycle — routing is a
+    // short call; aigw's quiet tracking covers it).
+    let lead_def = lead
+        .agent_name
+        .as_deref()
+        .and_then(|n| store.agents().get(n));
+    let prefs = lead_def
+        .as_ref()
+        .map(|d| completion_prefs(d, &model))
+        .unwrap_or_else(|| vec![model.clone()]);
+    let mark = TurnMark::new(&lead.handle, Some(lead.id), 0);
+    let mut factory = Factory {
         model: Some(model),
         system_prompt: Some("You route messages. Reply with JSON only.".into()),
         retain_history: Some(false),
         ..Default::default()
-    })
+    };
+    if let Some((proxy, ca, key, headers)) = gateway_factory(app, conv, &mark.id, &lead.handle, &prefs) {
+        factory.proxy = Some(proxy);
+        factory.ca_file = ca;
+        factory.api_key = key;
+        factory.headers = Some(headers);
+    }
+    let routed = Agent::factory(factory)
     .ok()
     .and_then(|a| match cancel::block_on(rt, stop, a.run(&prompt)) {
         Ran::Done(r) => r.ok(),

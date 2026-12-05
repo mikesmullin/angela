@@ -11,7 +11,11 @@ pub struct AgentDef {
     pub description: String,
     pub model: String,
     pub reasoning_effort: String,
-    pub models: Vec<String>,
+    /// Model dependencies (PLAN RUNTIME "Model references"): explicit
+    /// `local:<alias>` / `<provider>:<alias>` refs with optional fallback
+    /// chains and `optional` flags. Parsed leniently — bare strings stay
+    /// valid.
+    pub models: Vec<ModelDep>,
     pub context_window: Option<u64>,
     pub env: BTreeMap<String, String>,
     pub mcp: Vec<String>,
@@ -286,6 +290,146 @@ fn s(v: Option<&Value>) -> String {
     }
 }
 
+/// One entry of an agent's `models` dependency list: an explicit reference
+/// (`local:<alias>` or `<provider>:<alias>`), an optional fallback preference
+/// chain, and an `optional` flag (PLAN RUNTIME Q6/Q9 — a failed required dep
+/// fails the turn; `optional: true` deps let it continue).
+///
+/// Wire shape is lenient both ways: a bare string is a dep with no fallbacks
+/// and `optional: false`; an object `{"ref": "…", "fallback": [...],
+/// "optional": bool}` carries the rest. Serialization keeps bare deps as
+/// plain strings so stored rows and API consumers keep the simple shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelDep {
+    pub reference: String,
+    pub fallbacks: Vec<String>,
+    pub optional: bool,
+}
+
+impl ModelDep {
+    pub fn is_local(&self) -> bool {
+        self.reference.starts_with("local:")
+    }
+
+    /// The local preset alias this dep needs started (`local:<alias>` →
+    /// `<alias>`).
+    pub fn local_alias(&self) -> Option<String> {
+        self.reference
+            .strip_prefix("local:")
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Reference + fallback preference chain — what aigw sees in the
+    /// `x-aigw-model` header for completions served by this dep.
+    pub fn prefs(&self) -> Vec<String> {
+        let mut out = vec![self.reference.clone()];
+        out.extend(self.fallbacks.iter().cloned());
+        out
+    }
+}
+
+impl serde::Serialize for ModelDep {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.fallbacks.is_empty() && !self.optional {
+            return serializer.serialize_str(&self.reference);
+        }
+        use serde::ser::SerializeMap;
+        let mut m = serializer.serialize_map(Some(3))?;
+        m.serialize_entry("ref", &self.reference)?;
+        if !self.fallbacks.is_empty() {
+            m.serialize_entry("fallback", &self.fallbacks)?;
+        }
+        m.serialize_entry("optional", &self.optional)?;
+        m.end()
+    }
+}
+
+fn dep_from_string(t: &str) -> Option<ModelDep> {
+    let t = expand_env(t).trim().to_string();
+    if t.is_empty() || t.starts_with('#') {
+        return None;
+    }
+    Some(ModelDep { reference: t, fallbacks: Vec::new(), optional: false })
+}
+
+/// Parse a `models` value leniently: a JSON array of strings and/or
+/// `{"ref", "fallback", "optional"}` objects, or a newline-separated string
+/// of bare references (comments and blank lines ignored). Strings go through
+/// env expansion like every other string list.
+pub fn model_deps(v: Option<&Value>) -> Vec<ModelDep> {
+    let items: Vec<&Value> = match v {
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(Value::String(_)) => {
+            let text = v.and_then(Value::as_str).unwrap_or_default();
+            return expand_env(text)
+                .lines()
+                .filter_map(dep_from_string)
+                .collect();
+        }
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Value::String(t) => {
+                if let Some(d) = dep_from_string(t) {
+                    out.push(d);
+                }
+            }
+            Value::Object(o) => {
+                let reference = o
+                    .get("ref")
+                    .or_else(|| o.get("reference"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| dep_from_string(s).map(|d| d.reference));
+                let Some(reference) = reference else { continue };
+                let fallbacks = o
+                    .get("fallback")
+                    .or_else(|| o.get("fallbacks"))
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|f| Value::as_str(f).and_then(|s| {
+                                let s = expand_env(s).trim().to_string();
+                                (!s.is_empty()).then_some(s)
+                            }))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let optional = o.get("optional").and_then(Value::as_bool).unwrap_or(false);
+                out.push(ModelDep { reference, fallbacks, optional });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// For the agent store: parse the `models` column (JSON text).
+pub fn model_deps_from_json_text(text: Option<String>) -> Vec<ModelDep> {
+    let Some(text) = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    model_deps(Some(&v))
+}
+
+/// Local preset aliases an agent's dep list needs started, deduped, in order.
+pub fn local_dep_aliases(models: &[ModelDep]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in models {
+        if let Some(a) = d.local_alias() {
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+    }
+    out
+}
+
 fn string_list(v: Option<&Value>) -> Vec<String> {
     match v {
         Some(Value::Array(a)) => a
@@ -318,7 +462,7 @@ pub fn from_json(name_hint: &str, v: &Value, file: Option<String>) -> AgentDef {
         description: s(get("description")),
         model: s(get("model")),
         reasoning_effort: s(get("reasoningEffort").or_else(|| get("reasoning_effort"))),
-        models: string_list(get("models")),
+        models: model_deps(get("models")),
         context_window: get("contextWindow")
             .or_else(|| o.get("context_window"))
             .and_then(|x| x.as_u64()),
@@ -386,11 +530,11 @@ pub fn from_json(name_hint: &str, v: &Value, file: Option<String>) -> AgentDef {
         file,
     };
     let mut seen = Vec::new();
-    def.models.retain(|m| {
-        if m.is_empty() || seen.contains(m) {
+    def.models.retain(|d| {
+        if d.reference.is_empty() || seen.contains(&d.reference) {
             false
         } else {
-            seen.push(m.clone());
+            seen.push(d.reference.clone());
             true
         }
     });
@@ -513,4 +657,80 @@ pub fn default_agent() -> AgentDef {
 
 pub fn default_system_prompt() -> String {
     default_agent().system_prompt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_string_and_object_deps() {
+        let v = json!([
+            "local:liquid-450m",
+            {"ref": "local:qwen4-35b-a3b-strata", "fallback": ["openrouter:deepseek"], "optional": false},
+            {"reference": "local:paddleocr", "optional": true}
+        ]);
+        let deps = model_deps(Some(&v));
+        assert_eq!(deps.len(), 3);
+        assert_eq!(deps[0].reference, "local:liquid-450m");
+        assert!(deps[0].fallbacks.is_empty());
+        assert!(!deps[0].optional);
+        assert_eq!(deps[1].reference, "local:qwen4-35b-a3b-strata");
+        assert_eq!(deps[1].fallbacks, vec!["openrouter:deepseek"]);
+        assert_eq!(deps[2].reference, "local:paddleocr");
+    }
+
+    #[test]
+    fn parses_multiline_string_deps() {
+        let v = json!("# comment\nlocal:one\n\nlocal:two\n");
+        let deps = model_deps(Some(&v));
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].reference, "local:one");
+        assert_eq!(deps[1].reference, "local:two");
+    }
+
+    #[test]
+    fn serializes_bare_as_string_and_rich_as_object() {
+        let deps = vec![
+            ModelDep { reference: "local:a".into(), fallbacks: vec![], optional: false },
+            ModelDep {
+                reference: "local:b".into(),
+                fallbacks: vec!["openrouter:x".into()],
+                optional: false,
+            },
+        ];
+        let v = json!(deps);
+        assert_eq!(v[0], json!("local:a"));
+        assert_eq!(v[1]["ref"], json!("local:b"));
+        assert_eq!(v[1]["fallback"], json!(["openrouter:x"]));
+        assert_eq!(v[1]["optional"], json!(false));
+    }
+
+    #[test]
+    fn from_json_dedupes_by_reference() {
+        let v = json!({
+            "name": "t",
+            "models": ["local:a", "local:a", {"ref": "local:b"}]
+        });
+        let def = from_json("hint", &v, None);
+        let refs: Vec<&str> = def.models.iter().map(|d| d.reference.as_str()).collect();
+        assert_eq!(refs, vec!["local:a", "local:b"]);
+    }
+
+    #[test]
+    fn local_alias_extraction() {
+        assert_eq!(dep("local:x").local_alias().as_deref(), Some("x"));
+        assert_eq!(dep("openrouter:x").local_alias(), None);
+        assert!(dep("local:x").is_local());
+        assert!(!dep("openrouter:x").is_local());
+    }
+
+    fn dep(reference: &str) -> ModelDep {
+        ModelDep {
+            reference: reference.into(),
+            fallbacks: vec![],
+            optional: false,
+        }
+    }
 }
