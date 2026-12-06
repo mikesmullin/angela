@@ -417,6 +417,22 @@ pub fn model_deps_from_json_text(text: Option<String>) -> Vec<ModelDep> {
     model_deps(Some(&v))
 }
 
+pub fn with_model_dep(model: &str, deps: &[ModelDep]) -> Vec<ModelDep> {
+    let mut out = deps.to_vec();
+    let m = model.trim();
+    if m.starts_with("local:")
+        && !m.strip_prefix("local:").unwrap_or("").is_empty()
+        && !out.iter().any(|d| d.reference == m)
+    {
+        out.push(ModelDep {
+            reference: m.to_string(),
+            fallbacks: Vec::new(),
+            optional: false,
+        });
+    }
+    out
+}
+
 /// Local preset aliases an agent's dep list needs started, deduped, in order.
 pub fn local_dep_aliases(models: &[ModelDep]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

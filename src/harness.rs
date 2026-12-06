@@ -441,9 +441,14 @@ fn round_deps(
             .as_deref()
             .and_then(|n| agents.get(n))
             .unwrap_or_else(|| def.clone());
-        for d in &pdef.models {
+        let model = if pdef.model.trim().is_empty() {
+            def.model.trim()
+        } else {
+            pdef.model.trim()
+        };
+        for d in crate::agent_loader::with_model_dep(model, &pdef.models) {
             if !out.iter().any(|x| x.reference == d.reference) {
-                out.push(d.clone());
+                out.push(d);
             }
         }
     }
@@ -996,8 +1001,9 @@ pub fn run_turn(
     // Gateway mode: pin this turn's local deps against the queue (refcount
     // across queued+active turns, PLAN Q8). The scope ends announced turns
     // and releases the pins on every exit path.
+    let turn_deps = crate::agent_loader::with_model_dep(&model, &def.models);
     let mut scope = app.aigw.as_ref().map(|a| {
-        crate::aigw::TurnScope::pin(a.clone(), crate::agent_loader::local_dep_aliases(&def.models))
+        crate::aigw::TurnScope::pin(a.clone(), crate::agent_loader::local_dep_aliases(&turn_deps))
     });
     let slot_specs = if app.aigw.is_some() {
         // aigw enforces concurrency authoritatively (PLAN Phase 3.13); the
@@ -1021,7 +1027,7 @@ pub fn run_turn(
             }
         },
         &slot_specs,
-        &def.models,
+        &turn_deps,
         app.aigw.as_deref(),
         |_| std::thread::sleep(Duration::from_millis(250)),
         Duration::from_millis(250),
@@ -1086,11 +1092,11 @@ pub fn run_turn(
     // dep that fails to start fails the turn; `optional: true` deps are
     // surfaced and skipped.
     if let (Some(aigw), Some(scope)) = (app.aigw.as_ref(), scope.as_mut()) {
-        scope.announce(&session_id, &mark.id, &turn_models(&model, &def.models));
-        let (_ok, errs) = aigw.ensure_all(&def.models);
+        scope.announce(&session_id, &mark.id, &turn_models(&model, &turn_deps));
+        let (_ok, errs) = aigw.ensure_all(&turn_deps);
         let mut failed: Vec<String> = Vec::new();
         for (alias, msg) in &errs {
-            let required = def.models.iter().any(
+            let required = turn_deps.iter().any(
                 |d| d.local_alias().as_deref() == Some(alias.as_str()) && !d.optional,
             );
             if required {
@@ -1950,11 +1956,11 @@ fn run_participant(
     // `optional: true` deps are surfaced and skipped.
     let mut gw_opts = None;
     if let Some(aigw) = app.aigw.as_ref() {
-        let (_ok, errs) = aigw.ensure_all(&def.models);
+        let part_deps = crate::agent_loader::with_model_dep(model, &def.models);
+        let (_ok, errs) = aigw.ensure_all(&part_deps);
         let mut failed: Option<String> = None;
         for (alias, msg) in &errs {
-            let required = def
-                .models
+            let required = part_deps
                 .iter()
                 .any(|d| d.local_alias().as_deref() == Some(alias.as_str()) && !d.optional);
             if required && failed.is_none() {
@@ -1967,7 +1973,7 @@ fn run_participant(
             return Err(TurnError::Agent(msg));
         }
         if let Some(scope) = scope {
-            scope.announce(conv, &mark.id, &turn_models(model, &def.models));
+            scope.announce(conv, &mark.id, &turn_models(model, &part_deps));
         }
         gw_opts = gateway_factory(app, conv, &mark.id, &def.name, &completion_prefs(def, model));
     }
