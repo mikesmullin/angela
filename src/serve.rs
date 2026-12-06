@@ -1229,7 +1229,15 @@ impl Server {
                     return;
                 }
                 let stopped = st.cancels.stop(&session);
-                sink.json(200, &json!({ "ok": true, "stopped": stopped, "sessionId": session }))
+                let released = st
+                    .aigw
+                    .as_ref()
+                    .and_then(|g| g.abort(&session, None).ok())
+                    .unwrap_or(0);
+                sink.json(
+                    200,
+                    &json!({ "ok": true, "stopped": stopped, "released": released, "sessionId": session }),
+                )
             }
 
             ("POST", path) if path.starts_with("/api/sessions/") && path.ends_with("/dequeue") => {

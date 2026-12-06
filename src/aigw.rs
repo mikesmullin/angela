@@ -481,6 +481,24 @@ impl Aigw {
         }
     }
 
+    /// Tell aigw the session's work was cancelled, so it releases the in-flight
+    /// slot now instead of when it next writes to a client that has gone away.
+    pub fn abort(&self, session: &str, turn: Option<&str>) -> Result<usize, String> {
+        let body = json!({ "session": session, "turn": turn });
+        let resp = self
+            .client
+            .post(format!("{}/admin/abort", self.url))
+            .json(&body)
+            .send()
+            .map_err(|e| format!("abort notify: {e}"))?;
+        if !resp.status().is_success() {
+            let v: Value = resp.json().unwrap_or_default();
+            return Err(Self::error_message(&v));
+        }
+        let v: Value = resp.json().unwrap_or_default();
+        Ok(v.get("released").and_then(Value::as_u64).unwrap_or(0) as usize)
+    }
+
     /// Catalog default (`GET /v1/models`, the `default`-flagged entry),
     /// TTL-cached. `None` when aigw is unreachable.
     pub fn default_model(&self) -> Option<String> {
