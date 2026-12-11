@@ -85,6 +85,27 @@ pub fn gate_tool_gated(
         .is_ok()
 }
 
+pub fn deferred_tool(
+    agent: &mut Agent,
+    name: &str,
+    description: &str,
+    schema: &Value,
+    gate: &Gate,
+    body: Box<dyn Fn(&Value) -> Result<String, String> + Send + Sync>,
+) -> bool {
+    let stop = gate.stop.clone();
+    let (properties, required) = crate::mcp::schema_parts(schema);
+    agent
+        .tool(name, description, properties, required, move |args: &Value| {
+            if stop.stopped() {
+                return Err("stopped".into());
+            }
+            body(args)
+        })
+        .is_ok()
+        && agent.end_turn_after(name)
+}
+
 static EXTRA: std::sync::OnceLock<ExtraTools> = std::sync::OnceLock::new();
 
 pub fn set_extra_tools(f: ExtraTools) {

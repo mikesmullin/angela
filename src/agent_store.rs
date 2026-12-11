@@ -36,6 +36,18 @@ impl std::fmt::Display for AgentError {
     }
 }
 
+type ExternalAgents = Box<dyn Fn(&str) -> Option<AgentDef> + Send + Sync>;
+
+static EXTERNAL_AGENTS: std::sync::OnceLock<ExternalAgents> = std::sync::OnceLock::new();
+
+pub fn set_external_agents(resolve: impl Fn(&str) -> Option<AgentDef> + Send + Sync + 'static) {
+    let _ = EXTERNAL_AGENTS.set(Box::new(resolve));
+}
+
+pub fn external_agent(name: &str) -> Option<AgentDef> {
+    EXTERNAL_AGENTS.get().and_then(|f| f(name))
+}
+
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -137,16 +149,18 @@ impl<'a> AgentStore<'a> {
         if name.is_empty() {
             return None;
         }
-        self.store.with(|c| {
-            c.query_row(
-                &format!("SELECT {} FROM agents WHERE name = ?1", Self::COLS),
-                params![name],
-                Self::row,
-            )
-            .optional()
-            .ok()
-            .flatten()
-        })
+        self.store
+            .with(|c| {
+                c.query_row(
+                    &format!("SELECT {} FROM agents WHERE name = ?1", Self::COLS),
+                    params![name],
+                    Self::row,
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .or_else(|| external_agent(name))
     }
 
     pub fn count(&self) -> usize {

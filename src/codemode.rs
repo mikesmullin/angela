@@ -506,7 +506,7 @@ pub fn available(
     let mut out = BTreeMap::new();
     for (name, tool) in &agent.tools {
         let real = reverse.get(name).map(String::as_str).unwrap_or(name.as_str());
-        if real == TOOL_NAME {
+        if real == TOOL_NAME || tool.ends_turn {
             continue;
         }
         if !allowlist::matches_tool(allow_text, real) {
