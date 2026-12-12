@@ -1003,7 +1003,7 @@ pub fn run_turn(
     // and releases the pins on every exit path.
     let turn_deps = crate::agent_loader::with_model_dep(&model, &def.models);
     let mut scope = app.aigw.as_ref().map(|a| {
-        crate::aigw::TurnScope::pin(a.clone(), crate::agent_loader::local_dep_aliases(&turn_deps))
+        crate::aigw::TurnScope::new(a.clone())
     });
     let slot_specs = if app.aigw.is_some() {
         // aigw enforces concurrency authoritatively (PLAN Phase 3.13); the
@@ -1552,7 +1552,7 @@ pub fn run_round(
     // (PLAN Q8); each participant announces its own turn into the scope.
     let round_dep_list = round_deps(store, &conv, def, direct_pid);
     let mut scope = app.aigw.as_ref().map(|a| {
-        crate::aigw::TurnScope::pin(a.clone(), crate::agent_loader::local_dep_aliases(&round_dep_list))
+        crate::aigw::TurnScope::new(a.clone())
     });
     let slot_specs = if app.aigw.is_some() {
         // aigw enforces concurrency authoritatively (PLAN Phase 3.13).

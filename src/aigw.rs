@@ -2,8 +2,8 @@
 //!
 //! When `AIGW_URL` is set, angela runs in **gateway mode**: completions are
 //! routed through aigw with metadata headers (session/turn/agent/model
-//! prefs), and local preset lifecycle — start, stop, turn notifications,
-//! keep-warm reaping — is driven from here. Unset ⇒ legacy mode everywhere
+//! prefs), and local preset lifecycle and turn notifications are driven from here.
+//! Unset ⇒ legacy mode everywhere
 //! (zero behavior change; agl config resolution stays in charge).
 //!
 //! Env:
@@ -18,11 +18,10 @@
 //!                 non-empty value works there.
 //!
 //! Threading: everything here uses `reqwest::blocking`. Every caller —
-//! angela's HTTP handler threads and the reaper thread — is a plain std
+//! angela's HTTP handler threads — is a plain std
 //! thread, never a tokio worker context (reqwest::blocking panics in one;
 //! HANDOFF challenge #11).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +35,6 @@ pub const DEP_BLOCK_SECS: u64 = 600;
 /// Cap on waiting for a gate-timed swap to complete — aigw's default
 /// `gate_timeout_secs` (600) plus margin.
 const SWAP_WAIT_SECS: u64 = 660;
-const REAPER_TICK: Duration = Duration::from_secs(5);
 const STATE_TTL: Duration = Duration::from_secs(1);
 const CATALOG_TTL: Duration = Duration::from_secs(60);
 
@@ -81,21 +79,9 @@ pub enum StartOutcome {
     Failed(String),
 }
 
-struct DepRec {
-    /// Turns (queued or active) that need this alias — PLAN Q8: refcount
-    /// across active/queued turns.
-    refs: i64,
-    /// angela started this and has not stopped it (the local running set).
-    started: bool,
-    /// When refs dropped to 0 — the reaper's keep-warm baseline.
-    last_unneeded: Option<Instant>,
-}
-
 struct Inner {
-    deps: HashMap<String, DepRec>,
     state_at: Option<Instant>,
     state: Option<Value>,
-    keep_warm: Duration,
     catalog_at: Option<Instant>,
     default_model: Option<String>,
 }
@@ -120,33 +106,18 @@ impl Aigw {
                 }
             }
         }
-        let me = Arc::new(Aigw {
+        Arc::new(Aigw {
             url: url.trim_end_matches('/').to_string(),
             ca_file,
             api_key,
             client: b.build().unwrap_or_default(),
             inner: Mutex::new(Inner {
-                deps: HashMap::new(),
                 state_at: None,
                 state: None,
-                keep_warm: Duration::from_secs(60),
                 catalog_at: None,
                 default_model: None,
             }),
-        });
-        // Keep-warm reaper: a dedicated std thread (a blocking loop is fine
-        // there — PLAN §3.1.4).
-        std::thread::Builder::new()
-            .name("aigw-reaper".into())
-            .spawn({
-                let me = me.clone();
-                move || loop {
-                    std::thread::sleep(REAPER_TICK);
-                    me.sweep();
-                }
-            })
-            .ok();
-        me
+        })
     }
 
     pub fn url(&self) -> &str {
@@ -180,7 +151,7 @@ impl Aigw {
     }
 
     /// `GET /state`, TTL-cached (the drain-then-swap check ticks per 250 ms
-    /// while an item is held). Also refreshes the keep-warm grace.
+    /// while an item is held).
     pub fn state(&self) -> Option<Value> {
         {
             let inner = self.inner.lock().unwrap();
@@ -191,17 +162,10 @@ impl Aigw {
             }
         }
         let v = self.get_json("/state")?;
-        let keep_warm = v
-            .pointer("/queue/keep_warm_secs")
-            .and_then(Value::as_u64)
-            .map(Duration::from_secs);
         {
             let mut inner = self.inner.lock().unwrap();
             inner.state = Some(v.clone());
             inner.state_at = Some(Instant::now());
-            if let Some(kw) = keep_warm {
-                inner.keep_warm = kw;
-            }
         }
         Some(v)
     }
@@ -218,16 +182,8 @@ impl Aigw {
             .and_then(|p| p.get("phase").and_then(Value::as_str).map(str::to_string))
     }
 
-    /// True when angela started this preset and has not stopped it — the
-    /// local running set drain-then-swap reasons about.
     pub fn is_ready(&self, alias: &str) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .deps
-            .get(alias)
-            .map(|r| r.started)
-            .unwrap_or(false)
+        matches!(self.phase(alias).as_deref(), Some("running" | "starting"))
     }
 
     /// True when starting any of these aliases would displace a running
@@ -296,35 +252,6 @@ impl Aigw {
 
     // -- dependency lifecycle ----------------------------------------------
 
-    /// Count this turn against the given aliases (call when an item is
-    /// queued; PLAN Q8 — queued turns need their deps kept warm too).
-    pub fn pin(&self, aliases: &[String]) {
-        let mut inner = self.inner.lock().unwrap();
-        for a in aliases {
-            inner
-                .deps
-                .entry(a.clone())
-                .or_insert(DepRec {
-                    refs: 0,
-                    started: false,
-                    last_unneeded: None,
-                })
-                .refs += 1;
-        }
-    }
-
-    fn release(&self, aliases: &[String]) {
-        let mut inner = self.inner.lock().unwrap();
-        for a in aliases {
-            if let Some(rec) = inner.deps.get_mut(a) {
-                rec.refs = rec.refs.saturating_sub(1);
-                if rec.refs == 0 {
-                    rec.last_unneeded = Some(Instant::now());
-                }
-            }
-        }
-    }
-
     /// Start every local dep (in parallel — each blocks on aigw's
     /// health-wait). Returns `(ok_aliases, errors)`; errors are
     /// `(alias, message)` and it is the caller's job to decide which fail
@@ -354,29 +281,12 @@ impl Aigw {
         })
     }
 
-    fn unmark_started(&self, alias: &str) {
-        if let Some(rec) = self.inner.lock().unwrap().deps.get_mut(alias) {
-            rec.started = false;
-        }
-    }
-
     fn ensure_one(&self, alias: &str) -> Result<(), String> {
         if self.is_ready(alias) {
-            match self.phase(alias).as_deref() {
-                // Live and healthy (or coming up) — nothing to do.
-                Some("running") | Some("starting") | None => return Ok(()),
-                // Stale: the gateway evicted or lost it out from under us
-                // (exclusive eviction, crash give-up, manual stop) — clear
-                // the flag and start it now. `None` (unreachable `/state`)
-                // trusts the local flag; the completion surfaces real errors.
-                Some(_) => self.unmark_started(alias),
-            }
+            return Ok(());
         }
         match self.admin_start(alias, DEP_BLOCK_SECS)? {
-            StartOutcome::Running => {
-                self.mark_started(alias);
-                Ok(())
-            }
+            StartOutcome::Running => Ok(()),
             StartOutcome::PendingSwap => {
                 // Gate-timed swap: aigw queued it; it runs when the
                 // retention gate opens. Wait for our preset to come up.
@@ -384,7 +294,6 @@ impl Aigw {
                 while Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(1500));
                     if self.phase(alias).as_deref() == Some("running") {
-                        self.mark_started(alias);
                         return Ok(());
                     }
                 }
@@ -397,20 +306,6 @@ impl Aigw {
             )),
             StartOutcome::Failed(e) => Err(format!("preset `{alias}`: {e}")),
         }
-    }
-
-    fn mark_started(&self, alias: &str) {
-        self.inner
-            .lock()
-            .unwrap()
-            .deps
-            .entry(alias.to_string())
-            .or_insert(DepRec {
-                refs: 0,
-                started: false,
-                last_unneeded: None,
-            })
-            .started = true;
     }
 
     fn admin_start(&self, alias: &str, block_secs: u64) -> Result<StartOutcome, String> {
@@ -531,64 +426,18 @@ impl Aigw {
         default
     }
 
-    /// Reaper step: stop presets angela started once they have been
-    /// unneeded past the keep-warm grace (PLAN Q8: 60 s idle, published by
-    /// aigw as `queue.keep_warm_secs`).
-    /// One reaper step (the background thread runs this every
-    /// `REAPER_TICK`); exposed so tests can drive it deterministically.
-    pub fn sweep(&self) {
-        let now = Instant::now();
-        let keep_warm = self.inner.lock().unwrap().keep_warm;
-        let mut due = Vec::new();
-        {
-            let mut inner = self.inner.lock().unwrap();
-            for (alias, rec) in inner.deps.iter_mut() {
-                if rec.refs > 0 {
-                    rec.last_unneeded = None;
-                    continue;
-                }
-                if !rec.started {
-                    continue;
-                }
-                match rec.last_unneeded {
-                    None => rec.last_unneeded = Some(now),
-                    Some(t) => {
-                        if now.duration_since(t) > keep_warm {
-                            due.push(alias.clone());
-                        }
-                    }
-                }
-            }
-        }
-        for alias in due {
-            match self.stop_preset(&alias) {
-                Ok(()) => {
-                    self.inner.lock().unwrap().deps.remove(&alias);
-                }
-                Err(e) => eprintln!("angela: aigw reaper: stop {alias}: {e}"),
-            }
-        }
-    }
+
 }
 
-/// Turn-scoped gateway bookkeeping. Pins the turn's dep aliases at queue
-/// time and announces turns; on drop it ends every announced turn and
-/// releases the pins, so every exit path (success, cancel, error, refusal)
-/// unwinds cleanly. Group rounds pin the union once and announce each
-/// participant's turn into the same scope.
 pub struct TurnScope {
     aigw: Arc<Aigw>,
-    dep_aliases: Vec<String>,
     turns: Vec<(String, String)>,
 }
 
 impl TurnScope {
-    /// Pin `dep_aliases` against the queue and take the scope.
-    pub fn pin(aigw: Arc<Aigw>, dep_aliases: Vec<String>) -> Self {
-        aigw.pin(&dep_aliases);
+    pub fn new(aigw: Arc<Aigw>) -> Self {
         TurnScope {
             aigw,
-            dep_aliases,
             turns: Vec::new(),
         }
     }
@@ -609,6 +458,5 @@ impl Drop for TurnScope {
                 eprintln!("angela: aigw turn end {session}/{turn}: {e}");
             }
         }
-        self.aigw.release(&self.dep_aliases);
     }
 }

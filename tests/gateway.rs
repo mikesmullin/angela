@@ -2,8 +2,8 @@
 //!
 //! Spins up `tests/gateway/fake_aigw.py` and drives real turns through the
 //! harness: completions must carry the `x-aigw-*` metadata headers, deps
-//! must start before the first completion and release after the keep-warm
-//! grace, turn start/end must reach the gateway, and the drain-then-swap
+//! must start before the first completion, turn start/end must reach the
+//! gateway, and the drain-then-swap
 //! ordering primitives must hold a swap-required item while another
 //! session's queue head is servable.
 
@@ -106,12 +106,11 @@ fn app_state(dir: &std::path::Path, aigw: Arc<Aigw>) -> Arc<angela::serve::AppSt
 
 /// One full turn through the harness: the completion reaches the gateway
 /// with metadata headers, the dep starts before it, the turn is announced
-/// and ended, and the dep releases after the keep-warm grace.
+/// and ended.
 #[test]
 fn turn_carries_metadata_and_manages_deps() {
     let fake = Fake::start("meta");
     let aigw = Aigw::new(fake.url(), None, "k".into());
-    let _ = aigw.state(); // refresh keep_warm (=1s in the fake) from /state
 
     let dir = fake.app_dir("app");
     let app = app_state(&dir, aigw.clone());
@@ -214,19 +213,13 @@ fn turn_carries_metadata_and_manages_deps() {
         "header turn id != notified turn id: {text} vs {notified:?}"
     );
 
-    // Keep-warm release: refs dropped to 0 when the turn ended; after the
-    // grace the reaper (driven here for determinism) stops the dep.
-    std::thread::sleep(Duration::from_millis(1200));
-    aigw.sweep();
+    std::thread::sleep(Duration::from_secs(7));
     let evs = fake.events();
     assert!(
-        evs.iter().any(|e| {
-            e.get("kind").and_then(Value::as_str) == Some("stop")
-                && e.get("alias").and_then(Value::as_str) == Some("fake1")
-        }),
-        "dep not stopped after keep-warm: {evs:?}"
+        !evs.iter().any(|e| e.get("kind").and_then(Value::as_str) == Some("stop")),
+        "idle preset was stopped: {evs:?}"
     );
-    assert!(!aigw.is_ready("fake1"));
+    assert!(aigw.is_ready("fake1"));
 }
 
 /// Dep lifecycle against the fake's swap semantics: a same-port start is
@@ -263,8 +256,6 @@ fn dep_start_is_gate_timed_when_port_is_held() {
     assert!(errs2.is_empty(), "{errs2:?}");
     assert_eq!(ok2, vec!["fake2".to_string()]);
     assert!(aigw.is_ready("fake2"));
-    // The blocker is gone per the gateway's own view (angela's local
-    // tracking catches up via the reaper; the live phase is the truth).
     assert_eq!(aigw.phase("fake1").as_deref(), Some("stopped"));
 
     let evs = fake.events();
