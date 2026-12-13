@@ -707,6 +707,7 @@ pub struct TurnMark {
 #[derive(Default)]
 struct Said {
     reasoning: String,
+    reasoning_since: Option<std::time::Instant>,
     content: String,
     participant: Option<i64>,
 }
@@ -714,6 +715,13 @@ struct Said {
 impl Said {
     fn new(participant: Option<i64>) -> Self {
         Said { participant, ..Default::default() }
+    }
+
+    fn note_reasoning(&mut self, text: &str) {
+        if self.reasoning_since.is_none() {
+            self.reasoning_since = Some(std::time::Instant::now());
+        }
+        self.reasoning.push_str(text);
     }
 
     fn card(&self, kind: &str, text: &str, event_id: &str, mark: &TurnMark) -> Value {
@@ -732,8 +740,13 @@ impl Said {
         if text.trim().is_empty() {
             return;
         }
-        if let Ok(w) = store.append_event(conv, mark.ev("reasoning", json!({ "text": text }))) {
-            let card = self.card("reasoning", &text, &w.event_id, mark);
+        let ms = self.reasoning_since.take().map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        let mut ev = mark.ev("reasoning", json!({ "text": text }));
+        ev.duration_ms = ms;
+        if let Ok(w) = store.append_event(conv, ev) {
+            let mut card = self.card("reasoning", &text, &w.event_id, mark);
+            card["card"]["ts"] = json!(w.ts);
+            card["card"]["ms"] = json!(ms);
             emit(&card);
         }
     }
@@ -1320,6 +1333,7 @@ pub fn run_turn(
     );
 
     let mut said = Said::new(mark.participant);
+    let mut call_started: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
     let mut first_token_at: Option<std::time::Duration> = None;
     let answer = {
         let sid = session_id.clone();
@@ -1332,7 +1346,7 @@ pub fn run_turn(
                 }
                 match channel {
                 Channel::Reasoning => {
-                    said.reasoning.push_str(text);
+                    said.note_reasoning(text);
                     emit(&json!({ "type": "reasoning_delta", "text": text,
                                   "sessionId": sid, "handle": who }));
                 }
@@ -1349,31 +1363,33 @@ pub fn run_turn(
                     &sid,
                     mark.ev("tool_call", json!({ "id": id, "name": name, "args": args })),
                 );
-                let event_id = w.map(|x| x.event_id).unwrap_or_default();
+                call_started.insert(id.to_string(), std::time::Instant::now());
+                let (event_id, ts) = w.map(|x| (x.event_id, x.ts)).unwrap_or_default();
                 emit(&json!({
                     "type": "card",
-                    "card": { "kind": "tool_call", "name": name, "args": args,
-                              "eventId": event_id, "turn": mark.id, "handle": mark.handle,
+                    "card": { "kind": "tool_call", "name": name, "args": args, "callId": id,
+                              "eventId": event_id, "ts": ts, "turn": mark.id, "handle": mark.handle,
                               "visible": true },
                 }));
             }
             TurnEvent::ToolResult { id, name, text } => {
                 flush_approvals(store, &sid, &mark, approvals, emit);
                 let ok = !text.starts_with("error:") && !text.starts_with("denied:");
-                let w = store.append_event(
-                    &sid,
-                    mark.ev(
-                        "tool_result",
-                        json!({ "tool_call_id": id, "name": name, "text": text, "ok": ok,
-                                "denied": text.starts_with("denied:") }),
-                    ),
+                let ms = call_started.remove(id).map(|t| t.elapsed().as_secs_f64() * 1000.0);
+                let mut ev = mark.ev(
+                    "tool_result",
+                    json!({ "tool_call_id": id, "name": name, "text": text, "ok": ok,
+                            "denied": text.starts_with("denied:") }),
                 );
-                let event_id = w.map(|x| x.event_id).unwrap_or_default();
+                ev.duration_ms = ms;
+                let w = store.append_event(&sid, ev);
+                let (event_id, ts) = w.map(|x| (x.event_id, x.ts)).unwrap_or_default();
                 emit(&json!({
                     "type": "card",
                     "card": { "kind": "tool_result", "name": name, "text": text,
                               "ok": ok, "denied": text.starts_with("denied:"),
-                              "eventId": event_id, "turn": mark.id, "handle": mark.handle,
+                              "callId": id, "ms": ms,
+                              "eventId": event_id, "ts": ts, "turn": mark.id, "handle": mark.handle,
                               "visible": true },
                 }));
             }
@@ -1423,6 +1439,7 @@ pub fn run_turn(
     said.finish(store, &session_id, &mark, emit);
 
     let usage = agent.last_usage.lock().unwrap().clone();
+    let finish_reason = agent.last_finish_reason.lock().unwrap().clone();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let tok_per_sec = usage
         .as_ref()
@@ -1438,6 +1455,7 @@ pub fn run_turn(
             "duration_ms": elapsed_ms,
             "ttft_ms": first_token_at.map(|d| d.as_secs_f64() * 1000.0),
             "model": model,
+            "finish_reason": finish_reason,
         }),
         None => Value::Null,
     };
@@ -1473,7 +1491,11 @@ pub fn run_turn(
     if !text.is_empty() {
         if let Ok(w) = store.append_event(
             &session_id,
-            mark.ev("context_window", json!({ "role": "assistant", "content": text })),
+            mark.ev_with(
+                "context_window",
+                json!({ "role": "assistant", "content": text }),
+                &[("finish_reason", json!(finish_reason))],
+            ),
         ) {
             sealed_at = w.ts;
             sealed_id = w.event_id;
@@ -1486,7 +1508,7 @@ pub fn run_turn(
     emit(&json!({
         "type": "card",
         "card": { "kind": "assistant", "text": text, "telemetry": telemetry,
-                  "handle": handle, "turn": mark.id, "ts": sealed_at,
+                  "finishReason": finish_reason, "handle": handle, "turn": mark.id, "ts": sealed_at,
                   "eventId": sealed_id, "streaming": false },
     }));
 
@@ -1780,7 +1802,7 @@ pub fn run_round(
                 emit(&json!({ "type": "card", "card": { "kind": "error", "text": msg } }));
                 continue;
             }
-            let reply = match run_participant(
+            let (reply, finish_reason) = match run_participant(
                 app, store, rt, &stop.switch, approvals, &servers, &participant_def, &conv, &me,
                 &task, &model, &held_slots, scope.as_mut(), &mark, emit,
             ) {
@@ -1817,7 +1839,11 @@ pub fn run_round(
             let node = store
                 .append_event(
                     &conv,
-                    mark.ev("context_window", json!({ "role": "assistant", "content": text })),
+                    mark.ev_with(
+                        "context_window",
+                        json!({ "role": "assistant", "content": text }),
+                        &[("finish_reason", json!(finish_reason))],
+                    ),
                 )
                 .map_err(|e| TurnError::Store(e.to_string()))?;
             store.append_own_turn(&conv, me.id, &task.prompt, &text, Some(&task.task_id));
@@ -1828,7 +1854,7 @@ pub fn run_round(
                 "type": "card",
                 "card": {
                     "kind": "assistant", "text": text, "eventId": node.event_id,
-                    "participantId": me.id, "handle": me.handle, "turn": mark.id,
+                    "finishReason": finish_reason, "participantId": me.id, "handle": me.handle, "turn": mark.id,
                     "ts": node.ts,
                     "round": round_index, "streaming": false, "visible": true,
                 },
@@ -1936,7 +1962,7 @@ fn run_participant(
     scope: Option<&mut crate::aigw::TurnScope>,
     mark: &TurnMark,
     emit: &mut dyn FnMut(&Value) -> bool,
-) -> Result<String, TurnError> {
+) -> Result<(String, Option<String>), TurnError> {
     let system = if task.system_prompt.trim().is_empty() {
         let view = store.effective_session(conv).unwrap_or(Value::Null);
         let base = def.system_prompt_with_appendage(view["effective"]["soulAppendage"].as_str().unwrap_or(""));
@@ -2048,6 +2074,7 @@ fn run_participant(
     );
 
     let mut said = Said::new(Some(me.id));
+    let mut call_started: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
     let handle = me.handle.clone();
     let pid = me.id;
     let answer = {
@@ -2055,7 +2082,7 @@ fn run_participant(
             TurnEvent::Queued { .. } => {}
             TurnEvent::Delta { text, channel } => match channel {
                 Channel::Reasoning => {
-                    said.reasoning.push_str(text);
+                    said.note_reasoning(text);
                     emit(&json!({ "type": "reasoning_delta", "text": text,
                                   "sessionId": conv, "handle": handle, "participantId": pid }));
                 }
@@ -2071,30 +2098,32 @@ fn run_participant(
                     conv,
                     mark.ev("tool_call", json!({ "id": id, "name": name, "args": args })),
                 );
-                let event_id = w.map(|x| x.event_id).unwrap_or_default();
+                call_started.insert(id.to_string(), std::time::Instant::now());
+                let (event_id, ts) = w.map(|x| (x.event_id, x.ts)).unwrap_or_default();
                 emit(&json!({
                     "type": "card",
-                    "card": { "kind": "tool_call", "name": name, "args": args,
-                              "eventId": event_id, "participantId": pid,
+                    "card": { "kind": "tool_call", "name": name, "args": args, "callId": id,
+                              "eventId": event_id, "ts": ts, "participantId": pid,
                               "turn": mark.id, "handle": handle, "visible": true },
                 }));
             }
             TurnEvent::ToolResult { id, name, text } => {
                 flush_approvals(store, conv, mark, approvals, emit);
                 let ok = !text.starts_with("error:") && !text.starts_with("denied:");
-                let w = store.append_event(
-                    conv,
-                    mark.ev(
-                        "tool_result",
-                        json!({ "tool_call_id": id, "name": name, "text": text,
-                                "ok": ok, "denied": text.starts_with("denied:") }),
-                    ),
+                let ms = call_started.remove(id).map(|t| t.elapsed().as_secs_f64() * 1000.0);
+                let mut ev = mark.ev(
+                    "tool_result",
+                    json!({ "tool_call_id": id, "name": name, "text": text,
+                            "ok": ok, "denied": text.starts_with("denied:") }),
                 );
-                let event_id = w.map(|x| x.event_id).unwrap_or_default();
+                ev.duration_ms = ms;
+                let w = store.append_event(conv, ev);
+                let (event_id, ts) = w.map(|x| (x.event_id, x.ts)).unwrap_or_default();
                 emit(&json!({
                     "type": "card",
                     "card": { "kind": "tool_result", "name": name, "text": text, "ok": ok,
-                              "denied": text.starts_with("denied:"), "eventId": event_id,
+                              "denied": text.starts_with("denied:"), "callId": id, "ms": ms,
+                              "eventId": event_id, "ts": ts,
                               "participantId": pid, "turn": mark.id, "handle": handle,
                               "visible": true },
                 }));
@@ -2120,7 +2149,8 @@ fn run_participant(
     };
 
     said.finish(store, conv, mark, emit);
-    Ok(answer)
+    let finish_reason = agent.last_finish_reason.lock().unwrap().clone();
+    Ok((answer, finish_reason))
 }
 
 fn lead_assignment(
