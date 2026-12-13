@@ -223,6 +223,12 @@ impl McpServer {
             json!({ "name": name, "arguments": args }),
             timeout, stop,
         )?;
+        // The HTTP transport hands back the whole JSON-RPC envelope; unwrap it
+        // so flatten_content sees the tool result's `content`.
+        let result = match result.get("result") {
+            Some(inner) if inner.is_object() => inner.clone(),
+            _ => result,
+        };
         Ok(flatten_content(&result))
     }
 

@@ -305,15 +305,26 @@ fn default_model(app: &crate::serve::AppState) -> String {
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
-/// Normalize a model ref in gateway mode: `default`/empty resolves to the
-/// catalog default (agl's factory would resolve `default` from the agl
-/// config — the wrong source in gateway mode).
+/// The model ref a turn runs as when nothing selected one: in gateway
+/// mode the literal `default` — aigw resolves it per request (the running
+/// llm preset wins), so chat never substitutes a concrete preset here.
+fn default_turn_model(app: &crate::serve::AppState) -> String {
+    if app.aigw.is_some() {
+        return "default".to_string();
+    }
+    default_model(app)
+}
+
+/// Normalize a model ref in gateway mode: empty, `default`, and the legacy
+/// `llama-server:default` sentinel all pass through as the literal
+/// `default` — mapping it to a concrete preset is aigw's job, not chat's.
 fn normalize_ref(app: &crate::serve::AppState, m: String) -> String {
     if app.aigw.is_none() {
         return m;
     }
-    if m.trim().is_empty() || m.trim() == "default" {
-        return default_model(app);
+    let t = m.trim();
+    if t.is_empty() || t == "default" || t == DEFAULT_MODEL || t == "local-server:default" {
+        return "default".to_string();
     }
     m
 }
@@ -988,7 +999,7 @@ pub fn run_turn(
             .or_else(|| req.session_id.as_deref().and_then(|id| store.effective_session(id).and_then(|v| v.get("effective").cloned()))
                 .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
                 .filter(|m| !m.trim().is_empty()))
-            .unwrap_or_else(|| default_model(app)),
+            .unwrap_or_else(|| default_turn_model(app)),
     );
     let session_id = resolve_session(store, tabs, &req)?;
     emit(&json!({ "type": "session", "tabId": req.tab_id, "sessionId": session_id }));
@@ -1752,7 +1763,7 @@ pub fn run_round(
                 Some(participant_def.model.clone())
                     .filter(|m| !m.trim().is_empty())
                     .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from).filter(|m| !m.trim().is_empty()))
-                    .unwrap_or_else(|| default_model(app)),
+                    .unwrap_or_else(|| default_turn_model(app)),
             );
             let mark = TurnMark::new(&me.handle, Some(me.id), round_index);
 
@@ -2188,7 +2199,7 @@ fn lead_assignment(
             .filter(|m| !m.trim().is_empty())
             .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from))
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| default_model(app)),
+            .unwrap_or_else(|| default_turn_model(app)),
     );
     // Gateway mode: the routing completion goes through aigw too, stamped
     // with session/turn/agent metadata (no dep lifecycle — routing is a
