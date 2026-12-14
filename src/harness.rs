@@ -475,6 +475,69 @@ pub struct TurnRequest {
     pub session_id: Option<String>,
     pub from: Option<String>,
     pub reply_to: Option<String>,
+    pub direct_reply: bool,
+    pub direct_reply_to: Option<String>,
+}
+
+struct DirectReply {
+    participant: Option<i64>,
+    context: Vec<Message>,
+    tool_acl: Option<String>,
+    model: Option<String>,
+    system: Option<String>,
+}
+
+fn direct_reply(store: &ConvStore, req: &TurnRequest) -> Option<DirectReply> {
+    if !req.direct_reply {
+        return None;
+    }
+    let target = req
+        .direct_reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())?
+        .to_string();
+    let chain = store.chain_through(&target);
+    let node = chain.last()?;
+    if node.id != target {
+        return None;
+    }
+    let participant = node.participant_id;
+    let context: Vec<Message> = crate::session_store::context_items_from_events(
+        store.events_through(&target),
+    )
+    .iter()
+    .filter(|item| item.visible)
+    .filter_map(|item| item_to_message(item))
+    .collect();
+    let system = chain.iter().rev().find(|n| {
+        n.kind == "system"
+            && participant.map_or(true, |pid| n.participant_id == Some(pid))
+    });
+    let field = |k: &str| {
+        system
+            .and_then(|n| n.payload.get(k))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .filter(|s| !s.trim().is_empty())
+    };
+    Some(DirectReply {
+        participant,
+        context,
+        tool_acl: field("toolAcl"),
+        model: field("model"),
+        system: field("content"),
+    })
+}
+
+fn tool_access_for(def: &AgentDef, acl: Option<&str>) -> Option<(Vec<String>, String)> {
+    match acl.filter(|a| !a.trim().is_empty()) {
+        Some(text) => tool_access(&AgentDef {
+            aliases: text.to_string(),
+            ..Default::default()
+        }),
+        None => tool_access(def),
+    }
 }
 
 #[derive(Debug)]
@@ -852,17 +915,22 @@ fn record_prompt(
     system: &str,
     wire: &str,
     model: &str,
+    tool_acl: &str,
     history_turns: usize,
+    // Direct (thread) events resume the snapshot as-is: no regenerated
+    // system/agent_prompt nodes or cards for this turn.
+    skip_regeneration: bool,
     emit: &mut dyn FnMut(&Value) -> bool,
 ) {
+    if skip_regeneration {
+        return;
+    }
     if !system.trim().is_empty() {
-        let w = store.append_event(
-            conv,
-            mark.ev(
-                "system",
-                json!({ "content": system, "bytes": system.len(), "model": model }),
-            ),
-        );
+        let mut payload = json!({ "content": system, "bytes": system.len(), "model": model });
+        if !tool_acl.trim().is_empty() {
+            payload["toolAcl"] = json!(tool_acl);
+        }
+        let w = store.append_event(conv, mark.ev("system", payload));
         emit(&json!({
             "type": "card",
             "card": { "kind": "system_prompt", "text": system, "bytes": system.len(),
@@ -1008,10 +1076,13 @@ pub fn run_turn(
     if content.is_empty() {
         return Err(TurnError::EmptyContent);
     }
+    let direct = direct_reply(store, &req);
     let model = normalize_ref(
         app,
-        Some(def.model.clone())
-            .filter(|m| !m.trim().is_empty())
+        direct
+            .as_ref()
+            .and_then(|d| d.model.clone())
+            .or_else(|| Some(def.model.clone()).filter(|m| !m.trim().is_empty()))
             .or_else(|| req.model.clone().filter(|m| !m.trim().is_empty()))
             .or_else(|| req.session_id.as_deref().and_then(|id| store.effective_session(id).and_then(|v| v.get("effective").cloned()))
                 .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
@@ -1164,7 +1235,7 @@ pub fn run_turn(
         }
     }
 
-    if let Some(p) = me.clone() {
+    if let Some(p) = me.clone().filter(|_| direct.is_none()) {
         let roster = vec![p];
         let quiet = |store: &ConvStore, emit: &mut dyn FnMut(&Value) -> bool| {
             store.set_status(&session_id, "ready");
@@ -1233,9 +1304,19 @@ pub fn run_turn(
     }
 
     let started = std::time::Instant::now();
-    let task = me
+    let how = if direct.is_some() {
+        "The user sent you a direct reply; you are the only participant answering this turn."
+    } else {
+        "The user addressed you."
+    };
+    let mut task = me
         .as_ref()
-        .and_then(|p| crate::group::plan(store, &session_id, p, 0, true, "The user addressed you."));
+        .and_then(|p| crate::group::plan(store, &session_id, p, 0, true, how));
+    if let (Some(t), Some(d)) = (task.as_mut(), direct.as_ref()) {
+        t.context = d.context.clone();
+        // Thread-direct event: append the new prompt verbatim to the snapshot.
+        t.prompt = content.clone();
+    }
     let system = task
         .as_ref()
         .map(|t| t.system_prompt.clone())
@@ -1243,6 +1324,12 @@ pub fn run_turn(
             let view = store.effective_session(&session_id).unwrap_or(Value::Null);
             def.system_prompt_with_appendage(view["effective"]["soulAppendage"].as_str().unwrap_or(""))
         });
+    // Direct turns reuse the snapshot's system prompt as-is.
+    let system = direct
+        .as_ref()
+        .and_then(|d| d.system.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(system);
     let prompt = task
         .as_ref()
         .map(|t| t.prompt.clone())
@@ -1277,18 +1364,26 @@ pub fn run_turn(
                 agent.push_context(crate::media::with_images(&store.project_root, msg.clone()));
             }
         }
-        None => {
-            for item in store.build_context_window_items(&session_id) {
-                if !item.visible {
-                    continue;
-                }
-                if let Some(msg) = item_to_message(&item) {
-                    agent.push_context(crate::media::with_images(&store.project_root, msg));
+        None => match direct.as_ref() {
+            Some(d) => {
+                for msg in &d.context {
+                    agent.push_context(crate::media::with_images(&store.project_root, msg.clone()));
                 }
             }
-        }
+            None => {
+                for item in store.build_context_window_items(&session_id) {
+                    if !item.visible {
+                        continue;
+                    }
+                    if let Some(msg) = item_to_message(&item) {
+                        agent.push_context(crate::media::with_images(&store.project_root, msg));
+                    }
+                }
+            }
+        },
     }
-    let access = tool_access(def);
+    let snapshot_acl = direct.as_ref().and_then(|d| d.tool_acl.as_deref());
+    let access = tool_access_for(def, snapshot_acl);
     let enabled = access
         .as_ref()
         .map(|(enabled, _)| enabled.clone())
@@ -1357,6 +1452,7 @@ pub fn run_turn(
     let history_turns = task
         .as_ref()
         .map(|t| t.context.len())
+        .or_else(|| direct.as_ref().map(|d| d.context.len()))
         .unwrap_or_else(|| store.build_context_window_items(&session_id).len());
     let wire = match &task {
         Some(t) => crate::group::render_wire(&t.messages(), &mark.handle),
@@ -1369,7 +1465,9 @@ pub fn run_turn(
         &system,
         &wire,
         &model,
+        snapshot_acl.unwrap_or(&def.aliases),
         history_turns,
+        direct.is_some(),
         emit,
     );
 
@@ -1592,16 +1690,22 @@ pub fn run_round(
     );
 
     let roster = store.participants(&conv);
-    let direct_pid = req
-        .reply_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .and_then(|h| {
-            roster
-                .iter()
-                .find(|p| p.is_agent() && p.active && p.handle.eq_ignore_ascii_case(h))
-                .map(|p| p.id)
+    let direct = direct_reply(store, &req);
+    let direct_pid = direct
+        .as_ref()
+        .and_then(|d| d.participant)
+        .filter(|pid| roster.iter().any(|p| p.is_agent() && p.active && p.id == *pid))
+        .or_else(|| {
+            req.reply_to
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .and_then(|h| {
+                    roster
+                        .iter()
+                        .find(|p| p.is_agent() && p.active && p.handle.eq_ignore_ascii_case(h))
+                        .map(|p| p.id)
+                })
         });
     let item_id = store.queue_push(
         &conv,
@@ -1771,10 +1875,20 @@ pub fn run_round(
             } else {
                 ""
             };
-            let Some(task) = crate::group::plan(store, &conv, &me, round_index, reply_required, how)
+            let Some(mut task) = crate::group::plan(store, &conv, &me, round_index, reply_required, how)
             else {
                 continue;
             };
+            if round_index == 0 {
+                if let Some(d) = direct
+                    .as_ref()
+                    .filter(|d| d.participant.map_or(true, |pid| pid == me.id))
+                {
+                    task.context = d.context.clone();
+                    // Thread-direct event: append the new prompt verbatim.
+                    task.prompt = content.clone();
+                }
+            }
 
             emit(&json!({
                 "type": "speaking",
@@ -1788,10 +1902,27 @@ pub fn run_round(
             let participant_def = me.agent_name.as_deref()
                 .and_then(|name| store.agents().get(name))
                 .unwrap_or_else(|| def.clone());
+            let snapshot_acl = direct
+                .as_ref()
+                .filter(|d| round_index == 0 && d.participant.map_or(true, |pid| pid == me.id))
+                .and_then(|d| d.tool_acl.clone());
+            let is_direct = round_index == 0
+                && direct
+                    .as_ref()
+                    .filter(|d| d.participant.map_or(true, |pid| pid == me.id))
+                    .is_some();
+            let snapshot_system = direct
+                .as_ref()
+                .filter(|d| round_index == 0 && d.participant.map_or(true, |pid| pid == me.id))
+                .and_then(|d| d.system.clone())
+                .filter(|s| !s.trim().is_empty());
             let model = normalize_ref(
                 app,
-                Some(participant_def.model.clone())
-                    .filter(|m| !m.trim().is_empty())
+                direct
+                    .as_ref()
+                    .filter(|d| round_index == 0 && d.participant.map_or(true, |pid| pid == me.id))
+                    .and_then(|d| d.model.clone())
+                    .or_else(|| Some(participant_def.model.clone()).filter(|m| !m.trim().is_empty()))
                     .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from).filter(|m| !m.trim().is_empty()))
                     .unwrap_or_else(|| default_turn_model(app)),
             );
@@ -1845,7 +1976,8 @@ pub fn run_round(
             }
             let (reply, finish_reason) = match run_participant(
                 app, store, rt, &stop.switch, approvals, &servers, &participant_def, &conv, &me,
-                &task, &model, &held_slots, scope.as_mut(), &mark, emit,
+                &task, &model, snapshot_acl.as_deref(), snapshot_system.as_deref(), is_direct,
+                &held_slots, scope.as_mut(), &mark, emit,
             ) {
                 Ok(r) => r,
                 Err(TurnError::Stopped) => break 'rounds crate::group::Settled::Stopped,
@@ -1908,6 +2040,9 @@ pub fn run_round(
             }
         }
 
+        if direct.is_some() {
+            break crate::group::Settled::SilentRound;
+        }
         round_index += 1;
         responders = crate::group::responders(&roster, &content, round_index, &round_texts, &replied);
         if responders.is_empty() {
@@ -1999,12 +2134,21 @@ fn run_participant(
     me: &crate::conv_store::Participant,
     task: &crate::group::Task,
     model: &str,
+    snapshot_acl: Option<&str>,
+    snapshot_system: Option<&str>,
+    is_direct: bool,
     held_slots: &std::collections::HashMap<String, std::sync::Arc<agl::queue::Permit>>,
     scope: Option<&mut crate::aigw::TurnScope>,
     mark: &TurnMark,
     emit: &mut dyn FnMut(&Value) -> bool,
 ) -> Result<(String, Option<String>), TurnError> {
-    let system = if task.system_prompt.trim().is_empty() {
+    // Direct (thread) events reuse the snapshot's system prompt as-is.
+    let system = snapshot_system
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let system = match system {
+        Some(s) => s,
+        None => if task.system_prompt.trim().is_empty() {
         let view = store.effective_session(conv).unwrap_or(Value::Null);
         let base = def.system_prompt_with_appendage(view["effective"]["soulAppendage"].as_str().unwrap_or(""));
         format!(
@@ -2016,6 +2160,7 @@ fn run_participant(
         .to_string()
     } else {
         task.system_prompt.clone()
+    }
     };
     // Gateway mode: ensure this participant's local deps, announce the turn,
     // and route the completion through aigw with metadata headers. Q9:
@@ -2070,7 +2215,7 @@ fn run_participant(
         agent.push_context(crate::media::with_images(&store.project_root, msg.clone()));
     }
 
-    let access = tool_access(def);
+    let access = tool_access_for(def, snapshot_acl);
     let enabled = access
         .as_ref()
         .map(|(enabled, _)| enabled.clone())
@@ -2123,7 +2268,9 @@ fn run_participant(
         &system,
         &crate::group::render_wire(&task.messages(), &task.handle),
         model,
+        snapshot_acl.unwrap_or(&def.aliases),
         task.context.len(),
+        is_direct,
         emit,
     );
 

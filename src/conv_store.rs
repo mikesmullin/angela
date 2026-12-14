@@ -1400,6 +1400,39 @@ impl ConvStore {
         fold_event_metas(self.list_events(conv))
     }
 
+    pub fn chain_through(&self, node_id: &str) -> Vec<TreeNode> {
+        self.with(|c| {
+            let sql = format!(
+                "WITH RECURSIVE up(id) AS (
+                     SELECT ?1
+                     UNION ALL
+                     SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id
+                      WHERE n.parent_id IS NOT NULL
+                 )
+                 SELECT {} FROM nodes WHERE id IN (SELECT id FROM up) ORDER BY seq ASC",
+                Self::NODE_COLS
+            );
+            let mut st = match c.prepare(&sql) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let out: Vec<TreeNode> = match st.query_map(params![node_id], Self::row_to_node) {
+                Ok(it) => it.filter_map(|r| r.ok()).collect(),
+                Err(_) => Vec::new(),
+            };
+            out
+        })
+    }
+
+    pub fn events_through(&self, node_id: &str) -> Vec<EventWrapper> {
+        fold_event_metas(
+            self.chain_through(node_id)
+                .iter()
+                .map(TreeNode::to_event)
+                .collect(),
+        )
+    }
+
     pub fn set_visibility(&self, node_id: &str, visible: bool) -> bool {
         self.with(|c| {
             c.execute(

@@ -1073,6 +1073,11 @@ impl Server {
                     session_id: sv("sessionId"),
                     from: sv("from"),
                     reply_to: sv("replyTo"),
+                    direct_reply: body
+                        .get("directReply")
+                        .map(crate::session_store::js_truthy)
+                        .unwrap_or(false),
+                    direct_reply_to: sv("directReplyTo"),
                 };
                 if !crate::group::mentions(&turn.content).is_empty() {
                     match harness::resolve_session(&st.store, &st.tabs, &turn) {

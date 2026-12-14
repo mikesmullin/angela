@@ -69,6 +69,8 @@ fn run_one(app: &Arc<angela::serve::AppState>, def: &AgentDef, text: &str) -> Ve
         session_id: None,
         from: None,
         reply_to: None,
+        direct_reply: false,
+        direct_reply_to: None,
     };
     let mut events: Vec<Value> = Vec::new();
     let mut emit = |v: &Value| {
@@ -143,6 +145,8 @@ fn real_q9_required_vs_optional() {
         session_id: None,
         from: None,
         reply_to: None,
+        direct_reply: false,
+        direct_reply_to: None,
     };
     let mut events: Vec<Value> = Vec::new();
     let mut emit = |v: &Value| {
@@ -246,6 +250,8 @@ fn spawn_turn(
             session_id: None,
             from: None,
             reply_to: None,
+            direct_reply: false,
+            direct_reply_to: None,
         };
         let mut times = Vec::new();
         let mut emit = |v: &Value| {

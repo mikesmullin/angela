@@ -131,6 +131,8 @@ fn turn_carries_metadata_and_manages_deps() {
         session_id: None,
         from: None,
         reply_to: None,
+        direct_reply: false,
+        direct_reply_to: None,
     };
     let mut events: Vec<Value> = Vec::new();
     let mut emit = |v: &Value| {
