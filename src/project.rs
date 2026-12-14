@@ -18,7 +18,7 @@ pub fn resolve_project_root(config_path: Option<&str>) -> PathBuf {
 }
 
 pub fn angela_dir(root: &Path) -> PathBuf {
-    root.join(".angela")
+    crate::db::data_dir(root)
 }
 
 pub fn agents_dir(root: &Path) -> PathBuf {
@@ -40,7 +40,7 @@ pub struct Layout {
 pub fn ensure_angela_layout(root: &Path) -> io::Result<Layout> {
     let layout = Layout {
         root: root.to_path_buf(),
-        angela: angela_dir(root),
+        angela: crate::db::data_dir(root),
         agents: agents_dir(root),
         sessions: sessions_dir(root),
     };

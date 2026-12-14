@@ -278,8 +278,19 @@ CREATE INDEX IF NOT EXISTS idx_queue_conv_seq       ON queue_items(conversation_
 CREATE INDEX IF NOT EXISTS idx_participants_conv    ON participants(conversation_id, seat);
 CREATE INDEX IF NOT EXISTS idx_agents_name          ON agents(name);"#;
 
+pub fn data_dirname() -> String {
+    match std::env::var("ANGELA_DATA_DIRNAME") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => ".harness".to_string(),
+    }
+}
+
+pub fn data_dir(root: &Path) -> PathBuf {
+    root.join(data_dirname())
+}
+
 pub fn db_path(root: impl AsRef<Path>) -> PathBuf {
-    root.as_ref().join(".angela").join("conversations.db")
+    data_dir(root.as_ref()).join("conversations.db")
 }
 
 pub fn open(root: impl AsRef<Path>) -> rusqlite::Result<Connection> {

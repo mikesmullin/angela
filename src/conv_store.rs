@@ -518,7 +518,7 @@ impl ConvStore {
             let _ = c.execute("DELETE FROM queue_items WHERE conversation_id = ?1", params![id]);
             n
         });
-        let legacy = self.project_root.join(".angela").join("sessions");
+        let legacy = crate::db::data_dir(&self.project_root).join("sessions");
         for ext in ["json", "jsonl"] {
             let p = legacy.join(format!("{id}.{ext}"));
             if p.exists() {

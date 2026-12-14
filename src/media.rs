@@ -86,7 +86,7 @@ pub fn with_images(project_root: &Path, msg: Message) -> Message {
     if !text.contains("![") {
         return msg;
     }
-    let media_root = project_root.join(".angela").join("media");
+    let media_root = crate::db::data_dir(project_root).join("media");
     let mut parts: Vec<Value> = Vec::new();
     let mut clean = String::with_capacity(text.len());
     let mut rest = text.as_str();

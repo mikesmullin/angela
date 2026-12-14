@@ -24,7 +24,7 @@ impl Report {
 
 pub fn run(store: &ConvStore, root: &std::path::Path) -> Report {
     let mut report = Report::default();
-    let dir = root.join(".angela").join("sessions");
+    let dir = crate::db::data_dir(root).join("sessions");
     if !dir.exists() {
         return report;
     }

@@ -4,9 +4,9 @@ use crate::mcp::{Framing, ServerSpec};
 
 pub fn config_path() -> PathBuf {
     std::env::var_os("CHAT_MCP_CONFIG").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("ANGELA_ROOT").map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-            .join(".angela/mcp.json")
+        let root = std::env::var_os("ANGELA_ROOT").map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        crate::db::data_dir(&root).join("mcp.json")
     })
 }
 
