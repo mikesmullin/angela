@@ -587,6 +587,60 @@ impl AgentDef {
     pub fn tool_aliases(&self) -> HashMap<String, String> {
         parse_tool_aliases(&self.aliases)
     }
+
+    pub fn tool_acl(&self) -> Option<HashMap<String, String>> {
+        let text = self.aliases.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let parsed: Value = serde_json::from_str(text).ok()?;
+        let obj = parsed.as_object()?;
+        let mut out = HashMap::new();
+        for (name, value) in obj {
+            let acl = value.as_str()?;
+            if name.trim().is_empty() || !acl_valid(acl) {
+                return None;
+            }
+            out.insert(name.clone(), acl.to_string());
+        }
+        Some(out)
+    }
+}
+
+pub const ACL_NONE: &str = "none";
+pub const ACL_ALWAYS: &str = "always";
+pub const ACL_ASK: &str = "ask";
+pub const ACL_ASK_MARKER: &str = "# include: ";
+
+fn acl_valid(value: &str) -> bool {
+    value == ACL_NONE || value == ACL_ALWAYS || value == ACL_ASK
+}
+
+pub fn acl_included(acl: &HashMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = acl
+        .iter()
+        .filter(|(_, value)| value.as_str() != ACL_NONE)
+        .map(|(name, _)| name.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+pub fn acl_allowlist(acl: &HashMap<String, String>) -> String {
+    let mut always: Vec<String> = Vec::new();
+    let mut ask: Vec<String> = Vec::new();
+    for (name, value) in acl {
+        match value.as_str() {
+            ACL_ALWAYS => always.push(name.clone()),
+            ACL_ASK => ask.push(name.clone()),
+            _ => {}
+        }
+    }
+    always.sort();
+    ask.sort();
+    let mut rules = always;
+    rules.extend(ask.into_iter().map(|name| format!("{ACL_ASK_MARKER}{name}")));
+    rules.join("\n")
 }
 
 pub fn resolve_display(

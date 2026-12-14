@@ -280,6 +280,29 @@ pub fn connect_http_cancellable(name: &str, url: &str, timeout: Duration, stop: 
     }))
 }
 
+fn dechunk(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        let Some(nl) = rest.find("\r\n") else { break };
+        let size_hex = rest[..nl].split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else { break };
+        if size == 0 {
+            break;
+        }
+        let start = nl + 2;
+        let avail = rest.len().saturating_sub(start);
+        let take = size.min(avail);
+        out.push_str(&rest[start..start + take]);
+        if take < size {
+            break;
+        }
+        rest = &rest[start + take..];
+        rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+    }
+    out
+}
+
 fn http_rpc(url: &str, method: &str, params: Value, timeout: Duration, stop: &Cancel) -> Result<Value, String> {
     use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
@@ -351,8 +374,15 @@ fn http_rpc(url: &str, method: &str, params: Value, timeout: Duration, stop: &Ca
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
-    let payload: Value = serde_json::from_str(rest.trim_start_matches("\r\n\r\n").trim())
-        .unwrap_or(Value::Null);
+    let body_text = rest.trim_start_matches("\r\n\r\n");
+    // The devserver answers chunked; unwrap the framing or JSON parsing fails
+    // (silently empty tool lists / results).
+    let body_text = if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        dechunk(body_text)
+    } else {
+        body_text.to_string()
+    };
+    let payload: Value = serde_json::from_str(body_text.trim()).unwrap_or(Value::Null);
 
     if !(200..300).contains(&status) {
         let msg = payload

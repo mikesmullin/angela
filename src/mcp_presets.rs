@@ -81,7 +81,15 @@ pub fn tool_prefix(server: &str) -> String {
 }
 
 pub fn prefixed_tool_name(server: &str, tool: &str) -> String {
-    format!("{}__{}", tool_prefix(server), tool)
+    let prefix = tool_prefix(server);
+    // A tool that already carries its namespace (e.g. `factory__transit_blueprint`
+    // mounted from a server named `factory`) must not be re-prefixed into
+    // `factory__factory__transit_blueprint`.
+    if tool.starts_with(&format!("{prefix}__")) {
+        tool.to_string()
+    } else {
+        format!("{prefix}__{tool}")
+    }
 }
 
 pub fn split_tool_name(prefixed: &str) -> Option<(String, String)> {

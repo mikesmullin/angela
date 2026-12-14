@@ -588,17 +588,34 @@ fn tool_aliases_for(def: &AgentDef, servers: &[Arc<McpServer>]) -> HashMap<Strin
     aliases
 }
 
-fn install_tool_list_filter(agent: &mut Agent, allow_text: &str, aliases: Option<&HashMap<String, String>>) {
-    if allow_text.trim().is_empty() {
+fn tool_access(def: &AgentDef) -> Option<(Vec<String>, String)> {
+    let acl = def.tool_acl()?;
+    Some((
+        crate::agent_loader::acl_included(&acl),
+        crate::agent_loader::acl_allowlist(&acl),
+    ))
+}
+
+fn install_tool_list_filter(
+    agent: &mut Agent,
+    allow_text: &str,
+    enabled: Option<&Vec<String>>,
+    aliases: Option<&HashMap<String, String>>,
+) {
+    if enabled.is_none() && allow_text.trim().is_empty() {
         return;
     }
     let text = allow_text.to_string();
+    let included = enabled.cloned();
     let reverse: HashMap<String, String> = aliases
         .map(|m| m.iter().map(|(real, alias)| (alias.clone(), real.clone())).collect())
         .unwrap_or_default();
     agent.tool_list_filter = Some(std::sync::Arc::new(move |name: &str| {
         let real = reverse.get(name).map(String::as_str).unwrap_or(name);
-        crate::allowlist::matches_tool(&text, real)
+        match &included {
+            Some(list) => list.iter().any(|entry| entry == real || entry == name),
+            None => crate::allowlist::matches_tool(&text, real),
+        }
     }));
 }
 
@@ -1271,13 +1288,21 @@ pub fn run_turn(
             }
         }
     }
-    let rules = def.allowlist.clone();
-    let allow_text = rules.clone();
+    let access = tool_access(def);
+    let enabled = access
+        .as_ref()
+        .map(|(enabled, _)| enabled.clone())
+        .or_else(|| def.tools_enabled.clone());
+    let allow_text = access
+        .as_ref()
+        .map(|(_, allow)| allow.clone())
+        .unwrap_or_else(|| def.allowlist.clone());
+    let rules = allow_text.clone();
     let tool_aliases = tool_aliases_for(def, &servers);
     let tool_count = register_tools(
         &mut agent,
         &servers,
-        def.tools_enabled.as_ref(),
+        enabled.as_ref(),
         &allow_text,
         &session_id,
         Arc::clone(approvals),
@@ -1287,7 +1312,7 @@ pub fn run_turn(
     crate::chat_tools::register(
         &mut agent,
         app,
-        def.tools_enabled.as_ref(),
+        enabled.as_ref(),
         &allow_text,
         &session_id,
         Arc::clone(approvals),
@@ -1296,14 +1321,19 @@ pub fn run_turn(
     );
     crate::codemode::register(
         &mut agent,
-        def.tools_enabled.as_ref(),
+        enabled.as_ref(),
         &allow_text,
         &session_id,
         Arc::clone(approvals),
         Arc::clone(&stop.switch),
         Some(&tool_aliases),
     );
-    install_tool_list_filter(&mut agent, &allow_text, Some(&tool_aliases));
+    install_tool_list_filter(
+        &mut agent,
+        &allow_text,
+        enabled.as_ref(),
+        Some(&tool_aliases),
+    );
     let tool_names: Vec<String> = agent.tools.keys().cloned().collect();
 
     emit(&json!({
@@ -2040,12 +2070,20 @@ fn run_participant(
         agent.push_context(crate::media::with_images(&store.project_root, msg.clone()));
     }
 
-    let allow_text = def.allowlist.clone();
+    let access = tool_access(def);
+    let enabled = access
+        .as_ref()
+        .map(|(enabled, _)| enabled.clone())
+        .or_else(|| def.tools_enabled.clone());
+    let allow_text = access
+        .as_ref()
+        .map(|(_, allow)| allow.clone())
+        .unwrap_or_else(|| def.allowlist.clone());
     let tool_aliases = tool_aliases_for(def, servers);
     register_tools(
         &mut agent,
         servers,
-        def.tools_enabled.as_ref(),
+        enabled.as_ref(),
         &allow_text,
         conv,
         Arc::clone(approvals),
@@ -2055,7 +2093,7 @@ fn run_participant(
     crate::chat_tools::register(
         &mut agent,
         app,
-        def.tools_enabled.as_ref(),
+        enabled.as_ref(),
         &allow_text,
         conv,
         Arc::clone(approvals),
@@ -2064,14 +2102,19 @@ fn run_participant(
     );
     crate::codemode::register(
         &mut agent,
-        def.tools_enabled.as_ref(),
+        enabled.as_ref(),
         &allow_text,
         conv,
         Arc::clone(approvals),
         Arc::clone(stop),
         Some(&tool_aliases),
     );
-    install_tool_list_filter(&mut agent, &allow_text, Some(&tool_aliases));
+    install_tool_list_filter(
+        &mut agent,
+        &allow_text,
+        enabled.as_ref(),
+        Some(&tool_aliases),
+    );
 
     record_prompt(
         store,
