@@ -328,10 +328,10 @@ pub fn plan(
         .agent_name
         .as_deref()
         .and_then(|n| store.agents().get(n))
-        .map(|d| d.system_prompt_with_appendage(header.get("soulAppendage").and_then(|v| v.as_str()).unwrap_or("")))
+        .map(|d| d.system_prompt_with_appendage(header.get("soul").or_else(|| header.get("soulAppendage")).and_then(|v| v.as_str()).unwrap_or("")))
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| {
-            let extra = header.get("soulAppendage").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let extra = header.get("soul").or_else(|| header.get("soulAppendage")).and_then(|v| v.as_str()).unwrap_or("").trim();
             if extra.is_empty() { me.system_prompt.clone() } else { format!("{}\n\n{}", me.system_prompt.trim(), extra) }
         });
     let name = if me.display_name.trim().is_empty() {

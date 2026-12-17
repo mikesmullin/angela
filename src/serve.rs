@@ -23,6 +23,10 @@ pub struct AppState {
     pub queues: crate::queue::Queues,
     pub queue_sender: Option<QueueSender>,
     pub seat_sender: Option<SeatSender>,
+    /// Optional per-session filter for the agent's MCP server list. Called with
+    /// the session id and the agent's mcp list; the host (harness) narrows it
+    /// to the servers enabled for the session's team->activity scope.
+    pub mcp_gate: Option<McpGate>,
     /// aigw gateway client; `None` (the default, `AIGW_URL` unset) keeps the
     /// legacy path — completions resolve through agl config as before.
     pub aigw: Option<std::sync::Arc<crate::aigw::Aigw>>,
@@ -33,6 +37,21 @@ pub type PromptSender = std::sync::Arc<dyn Fn(&str, String, String, String) + Se
 pub type SeatSender = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 pub type QueueSender = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+pub type McpGate = std::sync::Arc<dyn Fn(&str, &mut Vec<String>) + Send + Sync>;
+
+/// Process-wide MCP gate, used where an AppState is not in hand (the
+/// multi-agent participant loop). The host installs the same closure it puts
+/// on AppState.mcp_gate.
+pub static MCP_GATE: std::sync::OnceLock<McpGate> = std::sync::OnceLock::new();
+
+pub fn gate_mcp(session: &str, mcp: &mut Vec<String>) {
+    if let Some(gate) = MCP_GATE.get() {
+        if !session.is_empty() {
+            gate(session, mcp);
+        }
+    }
+}
 
 fn seat_changed(st: &AppState, session: &str) {
     if let Some(send) = &st.seat_sender {
@@ -85,6 +104,7 @@ impl AppState {
             queues: crate::queue::Queues::new(),
             queue_sender: None,
             seat_sender: None,
+            mcp_gate: None,
             aigw: crate::aigw::from_env(),
         })
     }
@@ -425,7 +445,7 @@ fn agent_from_body(body: &Value, base: Option<crate::agent_loader::AgentDef>) ->
     if let Some(v) = st("name") { def.name = v.trim().to_string(); }
     if let Some(v) = st("description") { def.description = v; }
     if let Some(v) = st("model") { def.model = v; }
-    if let Some(v) = st("reasoningEffort") { def.reasoning_effort = v; }
+    if let Some(v) = st("reasoning").or_else(|| st("reasoningEffort")) { def.reasoning_effort = v; }
     if let Some(v) = o.get("models") { def.models = crate::agent_loader::model_deps(Some(v)); }
     if let Some(v) = list("mcp") { def.mcp = v; }
     if let Some(v) = st("allowlist") { def.allowlist = v; }
@@ -623,8 +643,49 @@ impl Server {
             ),
 
             ("GET", "/api/agents") => {
-                let agents: Vec<Value> =
-                    st.store.agents().list().iter().map(|a| a.to_json()).collect();
+                let scope_team = req.query_param("team").unwrap_or_default();
+                let scope_activity = req.query_param("activity").unwrap_or_default();
+                let scopes: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+                    st.store.with(|c| {
+                        let mut map = std::collections::HashMap::new();
+                        if let Ok(mut stmt) = c.prepare("SELECT name, team, activity FROM agents") {
+                            if let Ok(rows) = stmt.query_map([], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, Option<String>>(1)?,
+                                    r.get::<_, Option<String>>(2)?,
+                                ))
+                            }) {
+                                for (name, team, activity) in rows.flatten() {
+                                    map.insert(name, (team, activity));
+                                }
+                            }
+                        }
+                        map
+                    });
+                let agents: Vec<Value> = st
+                    .store
+                    .agents()
+                    .list()
+                    .iter()
+                    .filter(|a| {
+                        if scope_team.is_empty() || scope_activity.is_empty() {
+                            return true;
+                        }
+                        scopes.get(&a.name).is_some_and(|(t, ac)| {
+                            t.as_deref() == Some(scope_team.as_str())
+                                && ac.as_deref() == Some(scope_activity.as_str())
+                        })
+                    })
+                    .map(|a| {
+                        let mut j = a.to_json();
+                        if let Some((t, ac)) = scopes.get(&a.name) {
+                            j["team"] = json!(t);
+                            j["activity"] = json!(ac);
+                        }
+                        j
+                    })
+                    .collect();
                 let mut mcp_presets = crate::mcp_presets::names();
                 mcp_presets.push(crate::chat_tools::PREFIX.to_string());
                 mcp_presets.push(crate::harness::SANDBOX_SERVER.to_string());
@@ -666,7 +727,20 @@ impl Server {
                 let body = req.json();
                 let def = agent_from_body(&body, None);
                 match st.store.agents().save(&def, None) {
-                    Ok(a) => sink.json(200, &json!({ "ok": true, "agent": a.to_json() })),
+                    Ok(a) => {
+                        let team = body.get("team").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let activity = body.get("activity").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        if !team.is_empty() && !activity.is_empty() {
+                            let name = a.name.clone();
+                            st.store.with(|c| {
+                                let _ = c.execute(
+                                    "UPDATE agents SET team = ?1, activity = ?2 WHERE name = ?3",
+                                    rusqlite::params![team, activity, name],
+                                );
+                            });
+                        }
+                        sink.json(200, &json!({ "ok": true, "agent": a.to_json() }))
+                    }
                     Err(e) => sink.json(400, &json!({ "error": e.to_string() })),
                 }
             }
@@ -1107,13 +1181,23 @@ impl Server {
                             .and_then(|p| p.agent_name.clone())
                     })
                     .and_then(|n| st.store.agents().get(&n));
-                let def = turn
+                let mut def = turn
                     .agent
                     .as_deref()
                     .and_then(|n| st.store.agents().get(n))
                     .or(seated_def)
                     .or_else(|| st.store.agents().list().into_iter().next())
                     .unwrap_or_else(agent_loader::default_agent);
+                if let Some(gate) = &st.mcp_gate {
+                    let gate_sid = turn
+                        .session_id
+                        .clone()
+                        .or_else(|| st.tabs.get(&turn.tab_id).map(|e| e.session_id))
+                        .unwrap_or_default();
+                    if !gate_sid.is_empty() {
+                        gate(&gate_sid, &mut def.mcp);
+                    }
+                }
 
                 let seated = turn
                     .session_id

@@ -58,13 +58,7 @@ fn rand_hex(bytes: usize) -> String {
 }
 
 pub fn new_session_id() -> String {
-    let iso = now_iso();
-    let stem: String = iso
-        .chars()
-        .take(19)
-        .map(|c| if c == ':' || c == '.' { '-' } else { c })
-        .collect();
-    format!("{stem}_{}", rand_hex(3))
+    rand_hex(16)
 }
 
 pub fn new_event_id_pub() -> String {

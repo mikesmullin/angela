@@ -137,7 +137,7 @@ impl AgentDef {
             "name": self.name,
             "description": self.description,
             "model": self.model,
-            "reasoningEffort": self.reasoning_effort,
+            "reasoning": self.reasoning_effort,
             "models": self.models,
             "contextWindow": self.context_window,
             "env": self.env,
@@ -176,6 +176,9 @@ pub fn normalize_icon(raw: &str) -> Option<String> {
     t = t.strip_prefix("ph ").unwrap_or(t).trim();
     t = t.strip_prefix("ph-").unwrap_or(t);
     t = t.trim_matches('-');
+    if t == "hard-hats" {
+        t = "hard-hat";
+    }
     if t.is_empty() || t.len() > 64 {
         return None;
     }
@@ -477,7 +480,7 @@ pub fn from_json(name_hint: &str, v: &Value, file: Option<String>) -> AgentDef {
         },
         description: s(get("description")),
         model: s(get("model")),
-        reasoning_effort: s(get("reasoningEffort").or_else(|| get("reasoning_effort"))),
+        reasoning_effort: s(get("reasoning").or_else(|| get("reasoningEffort")).or_else(|| get("reasoning_effort"))),
         models: model_deps(get("models")),
         context_window: get("contextWindow")
             .or_else(|| o.get("context_window"))

@@ -36,7 +36,7 @@ fn is_descendant(to: &str, from: &str) -> bool {
     to == from || to.starts_with(&format!("{from}/"))
 }
 
-pub const INHERITABLE: &[&str] = &["purpose", "notes", "routing", "memoryHigh", "workspaceRoot", "worktree", "soulAppendage", "defaultAgents"];
+pub const INHERITABLE: &[&str] = &["purpose", "notes", "routing", "memoryHigh", "workspaceRoot", "worktree", "soul", "agents"];
 
 pub fn ancestors(raw: &str) -> Vec<String> {
     let Ok(name) = normalize(raw) else { return Vec::new() };
@@ -107,7 +107,7 @@ impl ConvStore {
         let mut names = Vec::new();
         for ancestor in ancestors(project) {
             let props = self.project_props(&ancestor);
-            if let Some(value) = props.get("defaultAgents") {
+            if let Some(value) = props.get("agents").or_else(|| props.get("defaultAgents")) {
                 let list = value.as_array().ok_or("invalid default agents")?;
                 names = list.iter().map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| "invalid default agent name".to_string())).collect::<Result<Vec<_>, _>>()?;
             }

@@ -224,6 +224,24 @@ impl McpPool {
             })
     }
 
+    /// Return a running pooled connection for this preset, if one exists.
+    pub fn connected_server(&self, name: &str) -> Option<Arc<McpServer>> {
+        let (host, sandbox) = Self::name_prefixes(name);
+        self.servers
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(key, result)| {
+                if (key.starts_with(&host) || key.starts_with(&sandbox))
+                    && result.as_ref().map(|s| s.is_running()).unwrap_or(false)
+                {
+                    result.as_ref().ok().cloned()
+                } else {
+                    None
+                }
+            })
+    }
+
     /// Close and drop every pooled connection for this server name.
     /// Returns how many were closed.
     pub fn disconnect(&self, name: &str) -> usize {
@@ -1322,7 +1340,7 @@ pub fn run_turn(
         .map(|t| t.system_prompt.clone())
         .unwrap_or_else(|| {
             let view = store.effective_session(&session_id).unwrap_or(Value::Null);
-            def.system_prompt_with_appendage(view["effective"]["soulAppendage"].as_str().unwrap_or(""))
+            def.system_prompt_with_appendage(view["effective"].get("soul").or_else(|| view["effective"].get("soulAppendage")).and_then(Value::as_str).unwrap_or(""))
         });
     // Direct turns reuse the snapshot's system prompt as-is.
     let system = direct
@@ -1899,7 +1917,7 @@ pub fn run_round(
                 "taskId": task.task_id,
             }));
 
-            let participant_def = me.agent_name.as_deref()
+            let mut participant_def = me.agent_name.as_deref()
                 .and_then(|name| store.agents().get(name))
                 .unwrap_or_else(|| def.clone());
             let snapshot_acl = direct
@@ -1938,6 +1956,7 @@ pub fn run_round(
             {
                 continue;
             }
+            crate::serve::gate_mcp(&conv, &mut participant_def.mcp);
             let root = std::path::Path::new(project_root);
             let file_root = file_root_for(store, &conv, root);
             let sandbox = match crate::sandbox::ensure(store, &conv, &participant_def, &stop.switch) {
@@ -2150,7 +2169,7 @@ fn run_participant(
         Some(s) => s,
         None => if task.system_prompt.trim().is_empty() {
         let view = store.effective_session(conv).unwrap_or(Value::Null);
-        let base = def.system_prompt_with_appendage(view["effective"]["soulAppendage"].as_str().unwrap_or(""));
+        let base = def.system_prompt_with_appendage(view["effective"].get("soul").or_else(|| view["effective"].get("soulAppendage")).and_then(Value::as_str).unwrap_or(""));
         format!(
             "{base}\n\nYou are @{} in a conversation with other participants. \
              Reply as yourself only.",
@@ -2526,7 +2545,7 @@ fn decide_now(
         .and_then(|n| store.agents().get(n))
         .map(|d| {
             let view = store.effective_session(conv).unwrap_or(Value::Null);
-            d.system_prompt_with_appendage(view["effective"]["soulAppendage"].as_str().unwrap_or(""))
+            d.system_prompt_with_appendage(view["effective"].get("soul").or_else(|| view["effective"].get("soulAppendage")).and_then(Value::as_str).unwrap_or(""))
         })
         .unwrap_or_else(|| me.system_prompt.clone());
     let verdict = crate::relevance::should_speak(rt, stop, me, &identity, &history);
