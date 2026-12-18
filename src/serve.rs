@@ -255,6 +255,8 @@ pub fn reconstruct_from_events(events: Vec<EventWrapper>) -> Vec<Value> {
                 "kind": if role == "user" { "user" } else { "assistant" },
                 "text": crate::session_store::js_string_of(po.get("content").unwrap()),
                 "from": po.get("from").cloned().unwrap_or(Value::Null),
+                "directReply": po.get("directReply").cloned().unwrap_or(Value::Null),
+                "directReplyTo": po.get("directReplyTo").cloned().unwrap_or(Value::Null),
                 "finishReason": wrap.meta.get("finish_reason").cloned().unwrap_or(Value::Null),
                 "visible": visible,
                 "telemetry": clone_telemetry(Some(&telemetry)),
@@ -466,7 +468,7 @@ fn agent_from_body(body: &Value, base: Option<crate::agent_loader::AgentDef>) ->
         Some(v) => def.max_turns = crate::agent_loader::normalize_max_turns(Some(v)),
         None => {}
     }
-    match o.get("sandboxImage").or_else(|| o.get("containerfile")) {
+    match o.get("sandbox").or_else(|| o.get("containerfile")) {
         Some(Value::Null) => def.containerfile = String::new(),
         Some(Value::String(s)) => def.containerfile = s.trim().to_string(),
         _ => {}

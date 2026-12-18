@@ -154,7 +154,7 @@ impl AgentDef {
             "accentColor": self.accent_color,
             "icon": self.icon,
             "maxTurns": self.max_turns,
-            "sandboxImage": if self.containerfile.is_empty() {
+            "sandbox": if self.containerfile.is_empty() {
                 None
             } else {
                 Some(self.containerfile.clone())
@@ -534,12 +534,12 @@ pub fn from_json(name_hint: &str, v: &Value, file: Option<String>) -> AgentDef {
         accent_color: normalize_hex(&s(get("accentColor").or_else(|| o.get("accent_color")))),
         icon: normalize_icon(&s(get("icon"))),
         max_turns: normalize_max_turns(get("maxTurns").or_else(|| o.get("max_turns"))),
-        containerfile: s(get("sandboxImage").or_else(|| o.get("containerfile"))),
+        containerfile: s(get("sandbox").or_else(|| o.get("containerfile"))),
         isolation: {
             let raw = s(get("isolation")).trim().to_ascii_lowercase();
             if raw == "sandbox" || raw == "host" {
                 raw
-            } else if s(get("sandboxImage").or_else(|| o.get("containerfile"))).trim().is_empty() {
+            } else if s(get("sandbox").or_else(|| o.get("containerfile"))).trim().is_empty() {
                 "host".into()
             } else {
                 "sandbox".into()

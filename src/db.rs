@@ -179,6 +179,7 @@ CREATE TABLE IF NOT EXISTS queue_items (
     model           TEXT NOT NULL DEFAULT '',
     tab_id          TEXT NOT NULL DEFAULT '',
     reason          TEXT NOT NULL DEFAULT '',
+    direct_reply_to TEXT NOT NULL DEFAULT '',
     ts              TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS memory_leaves (
@@ -338,6 +339,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE agents DROP COLUMN policy_mode",
         "ALTER TABLE conversation DROP COLUMN policy_mode",
         "DELETE FROM settings WHERE key = 'location'",
+        "ALTER TABLE queue_items ADD COLUMN direct_reply_to TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute(stmt, []);
     }

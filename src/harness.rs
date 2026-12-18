@@ -1126,6 +1126,9 @@ pub fn run_turn(
         },
     );
 
+    let direct_reply_to = if req.direct_reply {
+        req.direct_reply_to.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("")
+    } else { "" };
     let item_id = store.queue_push(
         &session_id,
         &content,
@@ -1133,6 +1136,7 @@ pub fn run_turn(
         &def.name,
         &model,
         &req.tab_id,
+        direct_reply_to,
     );
     // Gateway mode: pin this turn's local deps against the queue (refcount
     // across queued+active turns, PLAN Q8). The scope ends announced turns
@@ -1200,6 +1204,15 @@ pub fn run_turn(
     if let Some(from) = req.from.as_ref().filter(|f| !f.trim().is_empty()) {
         user_payload["from"] = json!(from.trim());
     }
+    let direct_target: Option<String> = if req.direct_reply {
+        req.direct_reply_to.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(String::from)
+    } else {
+        None
+    };
+    if let Some(target) = &direct_target {
+        user_payload["directReply"] = json!(true);
+        user_payload["directReplyTo"] = json!(target);
+    }
     let (event_id, ts) = match store.append_event(&session_id, NewEvent::new("context_window", user_payload)) {
         Ok(w) => (w.event_id, w.ts),
         Err(_) => (String::new(), String::new()),
@@ -1213,6 +1226,8 @@ pub fn run_turn(
             "eventId": event_id,
             "ts": ts,
             "visible": true,
+            "directReply": direct_target.is_some(),
+            "directReplyTo": direct_target.as_deref().unwrap_or_default(),
         },
     }));
 
@@ -1732,6 +1747,9 @@ pub fn run_round(
                         .map(|p| p.id)
                 })
         });
+    let direct_reply_to = if req.direct_reply {
+        req.direct_reply_to.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("")
+    } else { "" };
     let item_id = store.queue_push(
         &conv,
         &content,
@@ -1739,6 +1757,7 @@ pub fn run_round(
         &def.name,
         req.model.as_deref().unwrap_or_default(),
         &req.tab_id,
+        direct_reply_to,
     );
     // Gateway mode: pin the round's union of local deps against the queue
     // (PLAN Q8); each participant announces its own turn into the scope.
@@ -1804,6 +1823,15 @@ pub fn run_round(
     if let Some(from) = req.from.as_ref().filter(|f| !f.trim().is_empty()) {
         user_payload["from"] = json!(from.trim());
     }
+    let direct_target: Option<String> = if req.direct_reply {
+        req.direct_reply_to.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(String::from)
+    } else {
+        None
+    };
+    if let Some(target) = &direct_target {
+        user_payload["directReply"] = json!(true);
+        user_payload["directReplyTo"] = json!(target);
+    }
     let user_node = store
         .append_event(&conv, NewEvent::new("context_window", user_payload))
         .map_err(|e| TurnError::Store(e.to_string()))?;
@@ -1816,6 +1844,8 @@ pub fn run_round(
             "eventId": user_node.event_id,
             "ts": user_node.ts,
             "visible": true,
+            "directReply": direct_target.is_some(),
+            "directReplyTo": direct_target.as_deref().unwrap_or_default(),
         },
     }));
 

@@ -161,7 +161,7 @@ pub fn ensure(
     let containerfile = def.containerfile.trim();
     if containerfile.is_empty() {
         return Err(format!(
-            "could not start the sandbox for @{}: isolation is 'sandbox' but no sandbox image is set",
+            "could not start the sandbox for @{}: isolation is 'sandbox' but no sandbox definition is set",
             def.name
         ));
     }

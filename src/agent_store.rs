@@ -183,12 +183,12 @@ impl<'a> AgentStore<'a> {
         }
         if isolation == "sandbox" && containerfile.is_empty() {
             return Err(AgentError::BadIsolation(format!(
-                "agent {name:?} runs with isolation 'sandbox' but has no sandbox image — set an image reference or switch isolation to 'host'"
+                "agent {name:?} runs with isolation 'sandbox' but has no sandbox definition — choose a sandbox or switch isolation to 'host'"
             )));
         }
         if isolation == "host" && !containerfile.is_empty() {
             return Err(AgentError::BadIsolation(format!(
-                "agent {name:?} runs with isolation 'host' but has a sandbox image — a host agent never provisions a sandbox, so clear the image or switch isolation to 'sandbox'"
+                "agent {name:?} runs with isolation 'host' but has a sandbox definition — a host agent never provisions a sandbox, so clear the sandbox or switch isolation to 'sandbox'"
             )));
         }
         if isolation == "host" && def.mcp.iter().any(|n| n.trim() == crate::harness::SANDBOX_SERVER) {

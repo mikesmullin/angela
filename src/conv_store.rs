@@ -914,6 +914,7 @@ impl ConvStore {
         agent: &str,
         model: &str,
         tab_id: &str,
+        direct_reply_to: &str,
     ) -> String {
         let id = format!("q{}", &crate::session_store::new_event_id_pub()[1..]);
         let _ = self.with(|c| {
@@ -926,9 +927,9 @@ impl ConvStore {
                 .unwrap_or(1);
             c.execute(
                 "INSERT INTO queue_items
-                   (id, conversation_id, seq, text, from_name, agent, model, tab_id, reason, ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![id, conv, seq, text, from, agent, model, tab_id, "", now_iso()],
+                   (id, conversation_id, seq, text, from_name, agent, model, tab_id, reason, direct_reply_to, ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, conv, seq, text, from, agent, model, tab_id, "", direct_reply_to, now_iso()],
             )
         });
         id
@@ -937,10 +938,11 @@ impl ConvStore {
     pub fn queue_row(&self, conv: &str, id: &str) -> Option<Value> {
         self.with(|c| {
             c.query_row(
-                "SELECT id, text, from_name, agent, model, tab_id, reason, ts
+                "SELECT id, text, from_name, agent, model, tab_id, reason, ts, direct_reply_to
                    FROM queue_items WHERE id = ?1 AND conversation_id = ?2",
                 params![id, conv],
                 |r| {
+                    let direct: String = r.get(8)?;
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "text": r.get::<_, String>(1)?,
@@ -950,6 +952,8 @@ impl ConvStore {
                         "tabId": r.get::<_, String>(5)?,
                         "reason": r.get::<_, String>(6)?,
                         "ts": r.get::<_, String>(7)?,
+                        "directReply": !direct.is_empty(),
+                        "directReplyTo": direct,
                     }))
                 },
             )
@@ -962,19 +966,22 @@ impl ConvStore {
     pub fn queue_list(&self, conv: &str) -> Vec<Value> {
         self.with(|c| {
             let mut st = match c.prepare(
-                "SELECT id, text, from_name, reason, ts FROM queue_items
+                "SELECT id, text, from_name, reason, ts, direct_reply_to FROM queue_items
                   WHERE conversation_id = ?1 ORDER BY seq ASC",
             ) {
                 Ok(s) => s,
                 Err(_) => return Vec::new(),
             };
             let out = match st.query_map(params![conv], |r| {
+                let direct: String = r.get(5)?;
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "text": r.get::<_, String>(1)?,
                     "from": r.get::<_, String>(2)?,
                     "reason": r.get::<_, String>(3)?,
                     "ts": r.get::<_, String>(4)?,
+                    "directReply": !direct.is_empty(),
+                    "directReplyTo": direct,
                 }))
             }) {
                 Ok(it) => it.filter_map(|r| r.ok()).collect(),
@@ -987,13 +994,14 @@ impl ConvStore {
     pub fn queue_all(&self) -> Vec<Value> {
         self.with(|c| {
             let mut st = match c.prepare(
-                "SELECT id, conversation_id, text, from_name, agent, model, tab_id, reason, ts
+                "SELECT id, conversation_id, text, from_name, agent, model, tab_id, reason, ts, direct_reply_to
                    FROM queue_items ORDER BY conversation_id, seq ASC",
             ) {
                 Ok(s) => s,
                 Err(_) => return Vec::new(),
             };
             let out = match st.query_map([], |r| {
+                let direct: String = r.get(9)?;
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "sessionId": r.get::<_, String>(1)?,
@@ -1004,6 +1012,8 @@ impl ConvStore {
                     "tabId": r.get::<_, String>(6)?,
                     "reason": r.get::<_, String>(7)?,
                     "ts": r.get::<_, String>(8)?,
+                    "directReply": !direct.is_empty(),
+                    "directReplyTo": direct,
                 }))
             }) {
                 Ok(it) => it.filter_map(|r| r.ok()).collect(),
