@@ -334,9 +334,10 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE conversation ADD COLUMN branch_ref TEXT",
         "ALTER TABLE conversation ADD COLUMN workspace_root TEXT",
         "ALTER TABLE conversation ADD COLUMN soul_appendage TEXT",
-        "ALTER TABLE principal ADD COLUMN location TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE principal DROP COLUMN location",
         "ALTER TABLE agents DROP COLUMN policy_mode",
         "ALTER TABLE conversation DROP COLUMN policy_mode",
+        "DELETE FROM settings WHERE key = 'location'",
     ] {
         let _ = conn.execute(stmt, []);
     }

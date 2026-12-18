@@ -26,6 +26,15 @@ pub trait Backend: Send + Sync {
         worktree_path: &str,
         repo_git_dir: &str,
     ) -> Result<String, String>;
+    fn create_for(
+        &self,
+        image: &str,
+        worktree_path: &str,
+        repo_git_dir: &str,
+        _session: &str,
+    ) -> Result<String, String> {
+        self.create(image, worktree_path, repo_git_dir)
+    }
     fn prepare_worktree(&self, _id: &str) -> Result<(), String> { Ok(()) }
     fn state(&self, id: &str) -> Option<String>;
     fn destroy(&self, id: &str) -> Result<(), String>;
@@ -77,9 +86,10 @@ fn create_and_wait(
     image: &str,
     worktree_path: &str,
     repo_git_dir: &str,
+    session: &str,
 ) -> Result<String, String> {
     let be = backend()?;
-    let id = be.create(image, worktree_path, repo_git_dir)?;
+    let id = be.create_for(image, worktree_path, repo_git_dir, session)?;
     let iterations = (BOOT_TIMEOUT.as_millis() as usize) / (BOOT_POLL.as_millis() as usize).max(1);
     for _ in 0..iterations {
         if cancel.stopped() {
@@ -171,7 +181,7 @@ pub fn ensure(
         }
         store.forget_sandbox(session_id, &def.name);
     }
-    let cid = create_and_wait(cancel, containerfile, &worktree, &git_dir)
+    let cid = create_and_wait(cancel, containerfile, &worktree, &git_dir, session_id)
         .map_err(|e| format!("could not start the sandbox for @{}: {e}", def.name))?;
     store.set_sandbox(session_id, &def.name, &cid);
     store.set_sandbox_mount(session_id, &def.name, &worktree, &git_dir)

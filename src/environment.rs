@@ -134,7 +134,7 @@ fn article(word: &str) -> &'static str {
     }
 }
 
-pub fn section(epoch: i64, location: &str, user_name: &str, sandbox: &str) -> String {
+pub fn section(epoch: i64, user_name: &str, sandbox: &str) -> String {
     let mut out = String::from("\n## Environment\n\n");
     let sandbox = sandbox.trim();
     if sandbox.is_empty() {
@@ -158,10 +158,6 @@ pub fn section(epoch: i64, location: &str, user_name: &str, sandbox: &str) -> St
         long_time(epoch),
         epoch,
     ));
-    let location = location.trim();
-    if !location.is_empty() {
-        out.push_str(&format!("Your current geographic location: {location}.\n"));
-    }
     let user_name = user_name.trim();
     if !user_name.is_empty() {
         out.push_str(&format!(

@@ -530,7 +530,7 @@ pub fn flatten_content(result: &Value) -> String {
                 }
                 Some("image") => match media_ref_for_image(item) {
                     Some(name) => {
-                        out.push_str(&format!("\n![image](/media/{name})\n"));
+                        out.push_str(&format!("\n![image](/artifacts/{name})\n"));
                     }
                     None => {
                         if !out.is_empty() {

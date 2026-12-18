@@ -62,7 +62,7 @@ fn seat_changed(st: &AppState, session: &str) {
 impl AppState {
     pub fn new(project_root: impl AsRef<std::path::Path>, port: u16) -> std::io::Result<Self> {
         let root = project_root.as_ref().to_path_buf();
-        crate::media::set_media_root(crate::db::data_dir(&root).join("media"));
+        crate::media::set_media_root(crate::db::data_dir(&root).join("artifacts"));
         let store = ConvStore::new(&root)
             .map_err(|e| std::io::Error::other(format!("conversations.db: {e}")))?;
         let report = crate::migrate::run(&store, &root);

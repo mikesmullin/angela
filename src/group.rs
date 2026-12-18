@@ -355,7 +355,6 @@ pub fn plan(
     system.push_str(&rules_section(reply_required, how_you_got_here, title.as_str()));
     system.push_str(&crate::environment::section(
         crate::environment::now_epoch(),
-        &store.setting("location"),
         &store.setting("user__full_name"),
         header.get("sandboxId").and_then(|v| v.as_str()).unwrap_or_default(),
     ));

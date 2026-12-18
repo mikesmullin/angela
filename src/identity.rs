@@ -32,7 +32,6 @@ pub struct User {
     pub id: i64,
     pub name: String,
     pub display_name: String,
-    pub location: String,
     pub kind: String,
     pub disabled: bool,
 }
@@ -113,7 +112,6 @@ impl Identity<'_> {
             id,
             name: name.to_string(),
             display_name: display_name.trim().to_string(),
-            location: String::new(),
             kind: "user".into(),
             disabled: false,
         })
@@ -122,7 +120,7 @@ impl Identity<'_> {
     fn user_row(conn: &Connection, where_sql: &str, arg: &dyn rusqlite::ToSql) -> Option<User> {
         conn.query_row(
             &format!(
-                "SELECT id, name, display_name, location, kind, disabled FROM principal WHERE {where_sql}"
+                "SELECT id, name, display_name, kind, disabled FROM principal WHERE {where_sql}"
             ),
             [arg],
             |r| {
@@ -130,9 +128,8 @@ impl Identity<'_> {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     display_name: r.get(2)?,
-                    location: r.get(3)?,
-                    kind: r.get(4)?,
-                    disabled: r.get::<_, i64>(5)? != 0,
+                    kind: r.get(3)?,
+                    disabled: r.get::<_, i64>(4)? != 0,
                 })
             },
         )
@@ -152,7 +149,7 @@ impl Identity<'_> {
     pub fn list_users(&self) -> Vec<User> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, name, display_name, location, kind, disabled FROM principal WHERE kind = 'user' ORDER BY id")
+            .prepare("SELECT id, name, display_name, kind, disabled FROM principal WHERE kind = 'user' ORDER BY id")
             .unwrap();
         let rows = stmt
             .query_map([], |r| {
@@ -160,23 +157,12 @@ impl Identity<'_> {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     display_name: r.get(2)?,
-                    location: r.get(3)?,
-                    kind: r.get(4)?,
-                    disabled: r.get::<_, i64>(5)? != 0,
+                    kind: r.get(3)?,
+                    disabled: r.get::<_, i64>(4)? != 0,
                 })
             })
             .unwrap();
         rows.filter_map(Result::ok).collect()
-    }
-
-    pub fn set_location(&self, id: i64, location: &str) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE principal SET location = ?2 WHERE id = ?1",
-            rusqlite::params![id, location.trim()],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     pub fn set_disabled(&self, id: i64, disabled: bool) -> Result<(), String> {

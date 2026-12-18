@@ -761,8 +761,14 @@ pub fn register_tools(
                     } else {
                         TOOL_TIMEOUT
                     };
-                    match srv.call_tool_cancellable(&remote, args, timeout, &stop) {
-                        Ok(text) => Ok(text),
+                    let result = crate::media::with_session(&session, || {
+                        srv.call_tool_cancellable(&remote, args, timeout, &stop)
+                    });
+                    match result {
+                        Ok(mut text) => {
+                            crate::media::post_tool(&session, &gate_name, args, &mut text);
+                            Ok(text)
+                        }
                         Err(e) => Ok(format!("error: {e}")),
                     }
                 },
@@ -1607,6 +1613,7 @@ pub fn run_turn(
         Some(u) => json!({
             "prompt_tokens": u.prompt_tokens,
             "completion_tokens": u.completion_tokens,
+            "cached_tokens": u.cached_tokens(),
             "total_tokens": u.total_tokens,
             "tok_per_sec": tok_per_sec,
             "duration_ms": elapsed_ms,

@@ -1,10 +1,21 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use agl::provider::Message;
 use serde_json::{json, Value};
 
 static MEDIA_ROOT: OnceLock<PathBuf> = OnceLock::new();
+type Resolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
+type ToolHook = Arc<dyn Fn(&str, &str, &Value, &mut String) + Send + Sync>;
+type Registrar = Arc<dyn Fn(&str, &str) + Send + Sync>;
+static RESOLVER: OnceLock<Resolver> = OnceLock::new();
+static TOOL_HOOK: OnceLock<ToolHook> = OnceLock::new();
+static REGISTRAR: OnceLock<Registrar> = OnceLock::new();
+
+thread_local! {
+    static CURRENT_SESSION: RefCell<Option<String>> = RefCell::new(None);
+}
 
 pub fn set_media_root(dir: PathBuf) {
     let _ = MEDIA_ROOT.set(dir);
@@ -14,21 +25,68 @@ pub fn media_root() -> Option<&'static Path> {
     MEDIA_ROOT.get().map(|p| p.as_path())
 }
 
+pub fn set_namespace_resolver(f: Resolver) {
+    let _ = RESOLVER.set(f);
+}
+
+pub fn set_tool_hook(f: ToolHook) {
+    let _ = TOOL_HOOK.set(f);
+}
+
+pub fn set_artifact_registrar(f: Registrar) {
+    let _ = REGISTRAR.set(f);
+}
+
+pub fn with_session<T>(session: &str, f: impl FnOnce() -> T) -> T {
+    let prev = CURRENT_SESSION.with(|cell| cell.borrow_mut().replace(session.to_string()));
+    let out = f();
+    CURRENT_SESSION.with(|cell| *cell.borrow_mut() = prev);
+    out
+}
+
+pub fn post_tool(session: &str, tool: &str, args: &Value, text: &mut String) {
+    if let Some(hook) = TOOL_HOOK.get() {
+        hook(session, tool, args, text);
+    }
+}
+
+fn current_ns() -> Option<String> {
+    CURRENT_SESSION
+        .with(|cell| cell.borrow().clone())
+        .map(|session| match RESOLVER.get() {
+            Some(r) => r(&session),
+            None => session,
+        })
+        .filter(|s| !s.trim().is_empty())
+}
+
 const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 
 pub fn save_media_bytes(data: &[u8], ext: &str) -> Option<String> {
     let root = media_root()?;
-    write_media_file(root, data, ext)
+    let session = CURRENT_SESSION.with(|cell| cell.borrow().clone()).unwrap_or_default();
+    let rel = write_media_file(root, data, ext, current_ns().as_deref())?;
+    if !session.is_empty() {
+        if let Some(reg) = REGISTRAR.get() {
+            reg(&session, &rel);
+        }
+    }
+    Some(rel)
 }
 
-fn write_media_file(root: &Path, data: &[u8], ext: &str) -> Option<String> {
+fn write_media_file(root: &Path, data: &[u8], ext: &str, ns: Option<&str>) -> Option<String> {
     if data.len() > MAX_MEDIA_BYTES {
         return None;
     }
     let ext = sanitize_ext(ext);
-    std::fs::create_dir_all(root).ok()?;
-    let name = format!("mcp-{}.{}", rand_hex(4), ext);
-    let tmp = root.join(format!(".{name}.tmp-{}", std::process::id()));
+    let dir = match ns {
+        Some(ns) if !ns.is_empty() && !ns.contains('/') && !ns.contains('\\') && ns != "." && ns != ".." => root.join(ns),
+        _ => root.to_path_buf(),
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    let prefix = if matches!(ext.as_str(), "png" | "jpg" | "webp" | "gif") { "screenshot" } else { "media" };
+    let name = format!("{prefix}-{}.{}", rand_hex(4), ext);
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp).ok()?;
@@ -37,8 +95,11 @@ fn write_media_file(root: &Path, data: &[u8], ext: &str) -> Option<String> {
             return None;
         }
     }
-    std::fs::rename(&tmp, root.join(&name)).ok()?;
-    Some(name)
+    std::fs::rename(&tmp, dir.join(&name)).ok()?;
+    Some(match ns {
+        Some(ns) if !ns.is_empty() => format!("{ns}/{name}"),
+        _ => name,
+    })
 }
 
 fn sanitize_ext(ext: &str) -> String {
@@ -86,7 +147,7 @@ pub fn with_images(project_root: &Path, msg: Message) -> Message {
     if !text.contains("![") {
         return msg;
     }
-    let media_root = crate::db::data_dir(project_root).join("media");
+    let media_root = crate::db::data_dir(project_root).join("artifacts");
     let mut parts: Vec<Value> = Vec::new();
     let mut clean = String::with_capacity(text.len());
     let mut rest = text.as_str();
@@ -101,8 +162,15 @@ pub fn with_images(project_root: &Path, msg: Message) -> Message {
             .split_once("](")
             .map(|(_, u)| u.trim_end_matches(')'))
             .unwrap_or("");
-        if url.starts_with("/media/") {
-            match image_part(&media_root, url.trim_start_matches("/media/")) {
+        let rel = if url.starts_with("/media/") {
+            Some(url.trim_start_matches("/media/"))
+        } else if url.starts_with("/artifacts/") {
+            Some(url.trim_start_matches("/artifacts/"))
+        } else {
+            None
+        };
+        if let Some(rel) = rel {
+            match image_part(&media_root, rel) {
                 Some(part) => {
                     parts.push(part);
                     clean.push_str(head);
@@ -136,10 +204,24 @@ pub fn with_images(project_root: &Path, msg: Message) -> Message {
 }
 
 fn image_part(media_root: &Path, file: &str) -> Option<Value> {
-    if file.is_empty() || file.contains('/') || file.contains('\\') || file.contains("..") {
+    let file = file.trim_start_matches('/');
+    if file.is_empty() || file.contains('\\') || file.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
         return None;
     }
-    let bytes = std::fs::read(media_root.join(file)).ok()?;
+    let bytes = std::fs::read(media_root.join(file)).ok().or_else(|| {
+        if file.contains('/') {
+            return None;
+        }
+        let rd = std::fs::read_dir(media_root).ok()?;
+        for entry in rd.flatten() {
+            if entry.path().is_dir() {
+                if let Ok(b) = std::fs::read(entry.path().join(file)) {
+                    return Some(b);
+                }
+            }
+        }
+        None
+    })?;
     let mime = match file.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
