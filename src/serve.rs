@@ -466,7 +466,7 @@ fn agent_from_body(body: &Value, base: Option<crate::agent_loader::AgentDef>) ->
         Some(v) => def.max_turns = crate::agent_loader::normalize_max_turns(Some(v)),
         None => {}
     }
-    match o.get("containerFile").or_else(|| o.get("containerfile")) {
+    match o.get("sandboxImage").or_else(|| o.get("containerfile")) {
         Some(Value::Null) => def.containerfile = String::new(),
         Some(Value::String(s)) => def.containerfile = s.trim().to_string(),
         _ => {}

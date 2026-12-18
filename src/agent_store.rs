@@ -11,7 +11,6 @@ pub enum AgentError {
     BadName(String),
     Duplicate(String),
     NotFound(String),
-    BadContainerfile(String),
     BadIsolation(String),
     Db(String),
 }
@@ -26,10 +25,6 @@ impl std::fmt::Display for AgentError {
             ),
             AgentError::Duplicate(n) => write!(f, "an agent named \"{n}\" already exists"),
             AgentError::NotFound(n) => write!(f, "no agent named \"{n}\""),
-            AgentError::BadContainerfile(p) => write!(
-                f,
-                "\"{p}\" is not an absolute host path — a Containerfile must be one (PLAN55 D1)"
-            ),
             AgentError::BadIsolation(m) => write!(f, "{m}"),
             AgentError::Db(e) => write!(f, "{e}"),
         }
@@ -179,9 +174,6 @@ impl<'a> AgentStore<'a> {
             return Err(AgentError::BadName(name));
         }
         let containerfile = def.containerfile.trim().to_string();
-        if !containerfile.is_empty() && !std::path::Path::new(&containerfile).is_absolute() {
-            return Err(AgentError::BadContainerfile(containerfile));
-        }
         let isolation = def.isolation.trim().to_ascii_lowercase();
         if isolation != "host" && isolation != "sandbox" {
             return Err(AgentError::BadIsolation(format!(
@@ -191,12 +183,12 @@ impl<'a> AgentStore<'a> {
         }
         if isolation == "sandbox" && containerfile.is_empty() {
             return Err(AgentError::BadIsolation(format!(
-                "agent {name:?} runs with isolation 'sandbox' but has no Containerfile — set an absolute host Containerfile path or switch isolation to 'host'"
+                "agent {name:?} runs with isolation 'sandbox' but has no sandbox image — set an image reference or switch isolation to 'host'"
             )));
         }
         if isolation == "host" && !containerfile.is_empty() {
             return Err(AgentError::BadIsolation(format!(
-                "agent {name:?} runs with isolation 'host' but has a Containerfile — a host agent never provisions a sandbox, so clear the Containerfile or switch isolation to 'sandbox'"
+                "agent {name:?} runs with isolation 'host' but has a sandbox image — a host agent never provisions a sandbox, so clear the image or switch isolation to 'sandbox'"
             )));
         }
         if isolation == "host" && def.mcp.iter().any(|n| n.trim() == crate::harness::SANDBOX_SERVER) {

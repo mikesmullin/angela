@@ -68,17 +68,6 @@ pub fn exec_spec(
     })
 }
 
-fn image_for(containerfile: &str) -> String {
-    let name = match Path::new(containerfile).parent().and_then(|p| p.file_name()) {
-        Some(n) => n.to_str().unwrap_or("containerfile").to_string(),
-        None => "containerfile".to_string(),
-    };
-    if name == "headed" || name == "headless" {
-        return name;
-    }
-    format!("sbox-{name}:latest")
-}
-
 fn live(state: Option<&str>) -> bool {
     matches!(state, Some("ready" | "starting" | "cloning"))
 }
@@ -162,7 +151,7 @@ pub fn ensure(
     let containerfile = def.containerfile.trim();
     if containerfile.is_empty() {
         return Err(format!(
-            "could not start the sandbox for @{}: isolation is 'sandbox' but no Containerfile is set",
+            "could not start the sandbox for @{}: isolation is 'sandbox' but no sandbox image is set",
             def.name
         ));
     }
@@ -182,7 +171,7 @@ pub fn ensure(
         }
         store.forget_sandbox(session_id, &def.name);
     }
-    let cid = create_and_wait(cancel, &image_for(containerfile), &worktree, &git_dir)
+    let cid = create_and_wait(cancel, containerfile, &worktree, &git_dir)
         .map_err(|e| format!("could not start the sandbox for @{}: {e}", def.name))?;
     store.set_sandbox(session_id, &def.name, &cid);
     store.set_sandbox_mount(session_id, &def.name, &worktree, &git_dir)
