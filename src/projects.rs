@@ -36,7 +36,7 @@ fn is_descendant(to: &str, from: &str) -> bool {
     to == from || to.starts_with(&format!("{from}/"))
 }
 
-pub const INHERITABLE: &[&str] = &["purpose", "notes", "routing", "memoryHigh", "workspaceRoot", "worktree", "soul", "agents", "lead", "leadReasoning"];
+pub const INHERITABLE: &[&str] = &["purpose", "notes", "routing", "memoryHigh", "workspaceRoot", "worktree", "soul", "participants", "lead"];
 
 pub fn ancestors(raw: &str) -> Vec<String> {
     let Ok(name) = normalize(raw) else { return Vec::new() };
@@ -84,38 +84,32 @@ impl ConvStore {
 
     pub fn effective_session(&self, id: &str) -> Option<Value> {
         let session = self.load(id)?;
-        let mut inherited = serde_json::Map::new();
-        let mut chain = Vec::new();
-        for name in ancestors(session.get("project").and_then(Value::as_str).unwrap_or("")) {
-            let props = self.project_props(&name);
-            if let Some(obj) = props.as_object() {
-                for (key, value) in obj {
-                    if present(value) { inherited.insert(key.clone(), value.clone()); }
-                }
-                if !obj.is_empty() { chain.push(json!({"name": name, "props": props})); }
-            }
-        }
-        let mut effective = session.clone();
-        let obj = effective.as_object_mut()?;
-        for (key, value) in &inherited {
-            if !obj.get(key).is_some_and(present) { obj.insert(key.clone(), value.clone()); }
-        }
-        if obj.get("routing").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
-            obj.insert("routing".into(), json!("everyone"));
-        }
-        Some(json!({"session": session, "effective": effective, "inherited": inherited, "chain": chain}))
+        Some(json!({"session": session.clone(), "effective": session, "inherited": {}, "chain": []}))
     }
 
-    pub fn project_default_agents(&self, project: &str) -> Result<Vec<String>, String> {
-        let mut names = Vec::new();
-        for ancestor in ancestors(project) {
-            let props = self.project_props(&ancestor);
-            if let Some(value) = props.get("agents").or_else(|| props.get("defaultAgents")) {
-                let list = value.as_array().ok_or("invalid default agents")?;
-                names = list.iter().map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| "invalid default agent name".to_string())).collect::<Result<Vec<_>, _>>()?;
+    pub fn project_template_participants(&self, project: &str) -> Result<Vec<(String, String)>, String> {
+        let props = self.project_props(project);
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut push = |kind: &str, handle: &str| {
+            let handle = handle.trim().trim_start_matches('@').to_string();
+            if !handle.is_empty() && !out.iter().any(|(k, h)| k == kind && h.eq_ignore_ascii_case(&handle)) {
+                out.push((kind.to_string(), handle));
+            }
+        };
+        if let Some(list) = props.get("participants").and_then(Value::as_array) {
+            for row in list {
+                let kind = row.get("kind").and_then(Value::as_str).unwrap_or("agent");
+                let handle = row.get("handle").or_else(|| row.get("name")).and_then(Value::as_str).unwrap_or("");
+                push(kind, handle);
+            }
+        } else if let Some(list) = props.get("agents").and_then(Value::as_array) {
+            for row in list {
+                if let Some(h) = row.as_str() {
+                    push("agent", h);
+                }
             }
         }
-        Ok(names)
+        Ok(out)
     }
 
     pub fn inherited_worktree(&self, id: &str) -> Option<Value> {

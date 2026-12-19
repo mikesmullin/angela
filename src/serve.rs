@@ -796,16 +796,19 @@ impl Server {
                         return;
                     }
                 }
-                let mut default_agents = Vec::new();
-                match st.store.project_default_agents(project) {
-                    Ok(names) => for name in names {
-                        match st.store.agents().get(&name) {
-                            Some(def) => default_agents.push(def),
-                            None => { sink.json(400, &json!({"ok": false, "error": format!("default agent no longer exists: {name}")})); return; }
-                        }
-                    },
-                    Err(error) => { sink.json(400, &json!({"ok": false, "error": error})); return; }
-                }
+                let template_participants = if project.is_empty() {
+                    Vec::new()
+                } else {
+                    match st.store.project_template_participants(project) {
+                        Ok(list) => list,
+                        Err(error) => { sink.json(400, &json!({"ok": false, "error": error})); return; }
+                    }
+                };
+                let template_props = if project.is_empty() {
+                    Value::Null
+                } else {
+                    st.store.project_props(project)
+                };
                 match st.store.create(NewSession {
                     agent,
                     model,
@@ -822,13 +825,70 @@ impl Server {
                                 sink.json(500, &json!({"ok": false, "error": error}));
                                 return;
                             }
-                            let mut seated = 0;
-                            for def in &default_agents {
-                                if st.store.invite_mentioned_agent(id, def).is_none() {
-                                    sink.json(500, &json!({"ok": false, "error": format!("could not invite default agent: {}", def.name)}));
-                                    return;
+                            let mut patch = Map::new();
+                            if let Some(props) = template_props.as_object() {
+                                for key in ["purpose", "notes", "workspaceRoot"] {
+                                    if let Some(v) = props.get(key).filter(|v| !v.is_null()) {
+                                        patch.insert(key.to_string(), v.clone());
+                                    }
                                 }
-                                seated += 1;
+                                if let Some(v) = props.get("soul").filter(|v| !v.is_null()) {
+                                    patch.insert("soulAppendage".to_string(), v.clone());
+                                }
+                                if let Some(v) = props.get("memoryHigh").filter(|v| !v.is_null()) {
+                                    patch.insert("memoryHigh".to_string(), v.clone());
+                                }
+                                if let Some(v) = props.get("worktree").filter(|v| !v.is_null()) {
+                                    patch.insert("worktree".to_string(), v.clone());
+                                }
+                            }
+                            let routing = template_props
+                                .get("routing")
+                                .and_then(Value::as_str)
+                                .filter(|r| matches!(*r, "everyone" | "lead"))
+                                .unwrap_or("everyone");
+                            patch.insert("routing".to_string(), json!(routing));
+                            let lead = if routing == "lead" {
+                                template_props.get("lead").cloned().unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
+                            patch.insert("lead".to_string(), lead);
+                            st.store.update_meta(id, patch);
+                            let mut seated = 0;
+                            for (kind, handle) in &template_participants {
+                                if kind == "user" {
+                                    let user = st.store.identity().list_users().into_iter().find(|u| {
+                                        !u.disabled
+                                            && (u.name.eq_ignore_ascii_case(handle)
+                                                || crate::conv_store::handle_from(&u.name)
+                                                    .eq_ignore_ascii_case(handle))
+                                    });
+                                    let Some(user) = user else {
+                                        sink.json(400, &json!({"ok": false, "error": format!("default user no longer exists: {handle}")}));
+                                        return;
+                                    };
+                                    let display = if user.display_name.trim().is_empty() {
+                                        user.name.clone()
+                                    } else {
+                                        user.display_name.clone()
+                                    };
+                                    if st.store.invite_user(id, &user.name, &display).is_none() {
+                                        sink.json(500, &json!({"ok": false, "error": format!("could not invite default user: {handle}")}));
+                                        return;
+                                    }
+                                    seated += 1;
+                                } else {
+                                    let Some(def) = st.store.agents().list().into_iter().find(|d| d.name.eq_ignore_ascii_case(handle)) else {
+                                        sink.json(400, &json!({"ok": false, "error": format!("default agent no longer exists: {handle}")}));
+                                        return;
+                                    };
+                                    if st.store.invite_mentioned_agent(id, &def).is_none() {
+                                        sink.json(500, &json!({"ok": false, "error": format!("could not invite default agent: {}", def.name)}));
+                                        return;
+                                    }
+                                    seated += 1;
+                                }
                             }
                             if seated > 0 { seat_changed(st, id); }
                             sink.json(200, &json!({ "ok": true, "session": st.store.load(id) }))
@@ -898,7 +958,7 @@ impl Server {
                 )
             }
 
-            ("POST", path) if matches!(session_route(path), Some((_, "participants"))) => {
+            ("POST", path) if matches!(session_route(path), Some((_, "participants/ops"))) => {
                 let (id, _) = session_route(path).unwrap();
                 if st.store.load(id).is_none() {
                     sink.json(404, &json!({ "error": "not found" }));
@@ -906,17 +966,69 @@ impl Server {
                 }
                 let body = req.json();
                 let gs = |k: &str| body.get(k).and_then(|v| v.as_str());
-                if let Some(name) = gs("name") {
+                let op = gs("op").unwrap_or("");
+                if op == "kick" {
+                    let Some(pid) = body.get("id").and_then(Value::as_i64) else {
+                        sink.json(400, &json!({ "error": "participant id required" }));
+                        return;
+                    };
+                    let conv = st.store.participant(pid).map(|p| p.conversation_id);
+                    let ok = st.store.remove_participant(pid);
+                    if ok {
+                        if let Some(conv) = conv { seat_changed(st, &conv); }
+                    }
+                    sink.json(200, &json!({ "ok": ok, "participants": roster_json(&st.store, id) }));
+                    return;
+                }
+                if op == "reorder" {
+                    let ids: Vec<i64> = body
+                        .get("ids")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                        .unwrap_or_default();
+                    let roster = st.store.participants(id);
+                    let self_id = roster.iter().find(|p| p.kind == "user" && p.handle == "user").map(|p| p.id);
+                    let mut next = 0i64;
+                    for pid in ids {
+                        if Some(pid) == self_id { continue; }
+                        let mut patch = Map::new();
+                        patch.insert("seat".to_string(), json!(next));
+                        st.store.update_participant(pid, &patch);
+                        next += 1;
+                    }
+                    if let Some(self_id) = self_id {
+                        let mut patch = Map::new();
+                        patch.insert("seat".to_string(), json!(-1));
+                        st.store.update_participant(self_id, &patch);
+                    }
+                    seat_changed(st, id);
+                    sink.json(200, &json!({ "ok": true, "participants": roster_json(&st.store, id) }));
+                    return;
+                }
+                if op == "seat" {
+                    let Some(pid) = body.get("id").and_then(Value::as_i64) else {
+                        sink.json(400, &json!({ "error": "participant id required" }));
+                        return;
+                    };
+                    let seat = body.get("seat").and_then(Value::as_i64).unwrap_or(0);
+                    let mut patch = Map::new();
+                    patch.insert("seat".to_string(), json!(seat));
+                    let ok = st.store.update_participant(pid, &patch).is_some();
+                    if ok { seat_changed(st, id); }
+                    sink.json(200, &json!({ "ok": ok, "participants": roster_json(&st.store, id) }));
+                    return;
+                }
+                let invited = if let Some(name) = gs("name") {
                     let agent = st
                         .store
                         .agents()
                         .list()
                         .into_iter()
                         .find(|d| d.name.eq_ignore_ascii_case(name));
-                    let invited = match &agent {
+                    match agent {
                         Some(def) => {
                             let handle = def.name.to_ascii_lowercase();
-                            st.store.invite_mentioned_agent(id, def).or_else(|| {
+                            st.store.invite_mentioned_agent(id, &def).or_else(|| {
                                 st.store
                                     .participants(id)
                                     .into_iter()
@@ -924,19 +1036,19 @@ impl Server {
                             })
                         }
                         None => {
-                            let Some(user) = st
-                                .store
-                                .identity()
-                                .user_by_name(name)
-                                .filter(|u| !u.disabled)
-                            else {
+                            let handle_want = crate::conv_store::handle_from(name).to_ascii_lowercase();
+                            let user = st.store.identity().list_users().into_iter().find(|u| {
+                                !u.disabled
+                                    && (u.name.eq_ignore_ascii_case(name)
+                                        || crate::conv_store::handle_from(&u.name).eq_ignore_ascii_case(&handle_want))
+                            });
+                            let Some(user) = user else {
                                 sink.json(
                                     404,
                                     &json!({
                                         "error": format!(
-                                                    "no agent or user named {name:?} \
-                                                     — define an agent with + in the Agents rail"
-                                                )
+                                            "no agent or user named {name:?}"
+                                        )
                                     }),
                                 );
                                 return;
@@ -954,40 +1066,40 @@ impl Server {
                                     .find(|q| q.handle == handle && q.active)
                             })
                         }
-                    };
-                    match invited {
-                        Some(p) => {
-                            seat_changed(st, id);
-                            sink.json(200, &json!({ "ok": true, "participant": p.to_json() }))
-                        }
-                        None => sink.json(400, &json!({ "error": "could not seat participant" })),
                     }
-                    return;
-                }
-                let kind = gs("kind").unwrap_or("agent");
-                let agent_name = gs("agentName").or_else(|| gs("agent"));
-                let def = agent_name.and_then(|n| st.store.agents().get(n));
-                let system = gs("systemPrompt")
-                    .map(String::from)
-                    .or_else(|| def.as_ref().map(|d| d.system_prompt()))
-                    .unwrap_or_default();
-                let model = gs("model")
-                    .map(String::from)
-                    .or_else(|| def.as_ref().map(|d| d.model.clone()).filter(|m| !m.is_empty()));
-                match st.store.add_participant(
-                    id,
-                    kind,
-                    gs("handle").unwrap_or(""),
-                    gs("displayName"),
-                    agent_name,
-                    model.as_deref(),
-                    &system,
-                    gs("avatar"),
-                    gs("role"),
-                ) {
+                } else {
+                    let kind = gs("kind").unwrap_or("agent");
+                    let agent_name = gs("agentName").or_else(|| gs("agent"));
+                    let def = agent_name.and_then(|n| st.store.agents().get(n));
+                    let system = gs("systemPrompt")
+                        .map(String::from)
+                        .or_else(|| def.as_ref().map(|d| d.system_prompt()))
+                        .unwrap_or_default();
+                    let model = gs("model")
+                        .map(String::from)
+                        .or_else(|| def.as_ref().map(|d| d.model.clone()).filter(|m| !m.is_empty()));
+                    st.store.add_participant(
+                        id,
+                        kind,
+                        gs("handle").unwrap_or(""),
+                        gs("displayName"),
+                        agent_name,
+                        model.as_deref(),
+                        &system,
+                        gs("avatar"),
+                        gs("role"),
+                    )
+                };
+                match invited {
                     Some(p) => {
+                        if body.get("seat").and_then(Value::as_i64).is_some() {
+                            let seat = body.get("seat").and_then(Value::as_i64).unwrap_or(p.seat);
+                            let mut patch = Map::new();
+                            patch.insert("seat".to_string(), json!(seat));
+                            st.store.update_participant(p.id, &patch);
+                        }
                         seat_changed(st, id);
-                        sink.json(200, &json!({ "ok": true, "participant": p.to_json() }))
+                        sink.json(200, &json!({ "ok": true, "participant": p.to_json(), "participants": roster_json(&st.store, id) }))
                     }
                     None => sink.json(400, &json!({ "error": "could not seat participant" })),
                 }
@@ -1226,35 +1338,6 @@ impl Server {
                 }
                 sink.end();
                 return;
-            }
-
-            ("POST", path) if path.starts_with("/api/participants/") => {
-                let Some(pid) = path["/api/participants/".len()..].parse::<i64>().ok() else {
-                    sink.json(400, &json!({ "error": "bad participant id" }));
-                    return;
-                };
-                let body = req.json();
-                let patch = body.as_object().cloned().unwrap_or_default();
-                match st.store.update_participant(pid, &patch) {
-                    Some(p) => {
-                        seat_changed(st, &p.conversation_id);
-                        sink.json(200, &json!({ "ok": true, "participant": p.to_json() }))
-                    }
-                    None => sink.json(404, &json!({ "error": "not found" })),
-                }
-            }
-
-            ("DELETE", path) if path.starts_with("/api/participants/") => {
-                let Some(pid) = path["/api/participants/".len()..].parse::<i64>().ok() else {
-                    sink.json(400, &json!({ "error": "bad participant id" }));
-                    return;
-                };
-                let conv = st.store.participant(pid).map(|p| p.conversation_id);
-                let ok = st.store.remove_participant(pid);
-                if let Some(conv) = conv {
-                    seat_changed(st, &conv);
-                }
-                sink.json(200, &json!({ "ok": ok, "id": pid }))
             }
 
             ("POST", path) if path.starts_with("/api/nodes/") && path.ends_with("/visibility") => {
