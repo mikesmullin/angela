@@ -9,6 +9,18 @@ use crate::serve::AppState;
 
 pub const PREFIX: &str = "chat";
 
+static ROUTE_TARGETS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn route_targets() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    ROUTE_TARGETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn take_route_target(session: &str) -> Option<String> {
+    route_targets().lock().ok()?.remove(session)
+}
+
 pub type ExtraTools = Arc<dyn Fn(&mut Agent, &Gate) + Send + Sync>;
 
 #[derive(Clone)]
@@ -116,6 +128,10 @@ fn tool_name(tool: &str) -> String {
     format!("{PREFIX}__{tool}")
 }
 
+pub fn tool_name_for(tool: &str) -> String {
+    tool_name(tool)
+}
+
 
 pub fn names() -> Vec<String> {
     [
@@ -124,6 +140,7 @@ pub fn names() -> Vec<String> {
         "sessions_create",
         "sessions_prompt",
         "participants_list",
+        "route",
     ]
     .iter()
     .map(|t| tool_name(t))
@@ -471,6 +488,63 @@ pub fn register(
         }),
     ) {
         n += 1;
+    }
+
+    let a = Arc::clone(app);
+    let sess = session.to_string();
+    if one(
+        agent,
+        "route",
+        "Route the current conversation turn to another active agent participant.",
+        json!({
+            "type": "object",
+            "properties": {
+                "agent": { "type": "string", "description": "handle or name of the agent participant who should receive the turn" }
+            },
+            "required": ["agent"]
+        }),
+        enabled,
+        allow_text,
+        session,
+        &approvals,
+        &stop,
+        aliases,
+        Box::new(move |args: &Value| {
+            let raw = args.get("agent").and_then(Value::as_str).unwrap_or("").trim();
+            let target = raw.trim_start_matches('@').trim().to_lowercase();
+            if target.is_empty() {
+                return Err("agent is required".into());
+            }
+            let Some(def) = a.store.agents().get(&target) else {
+                return Err(format!("no agent named {raw:?}"));
+            };
+            let roster = a.store.participants(&sess);
+            let is_participant = roster.iter().any(|p| {
+                p.is_agent()
+                    && p.active
+                    && (p.handle.eq_ignore_ascii_case(&target)
+                        || p.agent_name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&def.name)))
+            });
+            if !is_participant {
+                return Err(format!(
+                    "agent {raw:?} is not an active participant in this conversation"
+                ));
+            }
+            route_targets()
+                .lock()
+                .map_err(|e| e.to_string())?
+                .insert(sess.clone(), def.name.to_ascii_lowercase());
+            Ok(format!("routed to @{}", def.name.to_ascii_lowercase()))
+        }),
+    ) {
+        n += 1;
+        agent.end_turn_after(&crate::agent_loader::resolve_display(
+            agent,
+            aliases,
+            &tool_name("route"),
+        ));
     }
 
     n

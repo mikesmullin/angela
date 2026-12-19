@@ -36,7 +36,7 @@ fn is_descendant(to: &str, from: &str) -> bool {
     to == from || to.starts_with(&format!("{from}/"))
 }
 
-pub const INHERITABLE: &[&str] = &["purpose", "notes", "routing", "memoryHigh", "workspaceRoot", "worktree", "soul", "agents"];
+pub const INHERITABLE: &[&str] = &["purpose", "notes", "routing", "memoryHigh", "workspaceRoot", "worktree", "soul", "agents", "lead", "leadReasoning"];
 
 pub fn ancestors(raw: &str) -> Vec<String> {
     let Ok(name) = normalize(raw) else { return Vec::new() };
@@ -99,6 +99,9 @@ impl ConvStore {
         let obj = effective.as_object_mut()?;
         for (key, value) in &inherited {
             if !obj.get(key).is_some_and(present) { obj.insert(key.clone(), value.clone()); }
+        }
+        if obj.get("routing").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
+            obj.insert("routing".into(), json!("everyone"));
         }
         Some(json!({"session": session, "effective": effective, "inherited": inherited, "chain": chain}))
     }

@@ -347,6 +347,28 @@ fn normalize_ref(app: &crate::serve::AppState, m: String) -> String {
     m
 }
 
+fn first_llm_model(app: &crate::serve::AppState, def: &AgentDef) -> Option<String> {
+    let aigw = app.aigw.as_ref()?;
+    let st = aigw.state()?;
+    let presets = st.get("presets")?.as_array()?;
+    for dep in &def.models {
+        let reference = dep.reference.trim();
+        if reference.is_empty() {
+            continue;
+        }
+        let alias = reference.strip_prefix("local:").unwrap_or(reference);
+        if let Some(p) = presets
+            .iter()
+            .find(|p| p.get("alias").and_then(Value::as_str) == Some(alias))
+        {
+            if p.get("llm").and_then(Value::as_bool) == Some(true) {
+                return Some(reference.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// The refs a turn may use — the completion model plus every dep's ref and
 /// fallbacks. aigw's retention gate protects the presets an active turn
 /// lists (PLAN Phase 3.13 layer 3).
@@ -1121,6 +1143,7 @@ pub fn run_turn(
             .as_ref()
             .and_then(|d| d.model.clone())
             .or_else(|| req.model.clone().filter(|m| !m.trim().is_empty()))
+            .or_else(|| first_llm_model(app, def))
             .or_else(|| Some(def.model.clone()).filter(|m| !m.trim().is_empty()))
             .or_else(|| req.session_id.as_deref().and_then(|id| store.effective_session(id).and_then(|v| v.get("effective").cloned()))
                 .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
@@ -1783,7 +1806,7 @@ pub fn run_round(
         // aigw enforces concurrency authoritatively (PLAN Phase 3.13).
         Vec::new()
     } else {
-        round_slot_specs(store, &conv, def, direct_pid)
+        round_slot_specs(app, store, &conv, def, direct_pid)
     };
     let mut held_slots: std::collections::HashMap<String, std::sync::Arc<agl::queue::Permit>> =
         std::collections::HashMap::new();
@@ -1908,6 +1931,12 @@ pub fn run_round(
                     .into_iter()
                     .map(|pid| (pid, crate::group::Invite::Mentioned))
                     .collect()
+            } else if routing == "everyone" {
+                roster
+                    .iter()
+                    .filter(|p| p.is_agent() && p.active)
+                    .map(|p| (p.id, crate::group::Invite::Always))
+                    .collect()
             } else {
                 classify(store, &roster, &content, emit)
             }
@@ -1991,6 +2020,7 @@ pub fn run_round(
                     .as_ref()
                     .filter(|d| round_index == 0 && d.participant.map_or(true, |pid| pid == me.id))
                     .and_then(|d| d.model.clone())
+                    .or_else(|| first_llm_model(app, &participant_def))
                     .or_else(|| Some(participant_def.model.clone()).filter(|m| !m.trim().is_empty()))
                     .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from).filter(|m| !m.trim().is_empty()))
                     .unwrap_or_else(|| default_turn_model(app)),
@@ -2155,7 +2185,7 @@ pub fn run_round(
     Ok(())
 }
 
-fn round_slot_specs(store: &ConvStore, conv: &str, def: &AgentDef, only: Option<i64>) -> Vec<String> {
+fn round_slot_specs(app: &crate::serve::AppState, store: &ConvStore, conv: &str, def: &AgentDef, only: Option<i64>) -> Vec<String> {
     let header = store.effective_session(conv).and_then(|v| v.get("effective").cloned()).unwrap_or(Value::Null);
     let agents = store.agents();
     let mut out: Vec<String> = Vec::new();
@@ -2168,8 +2198,8 @@ fn round_slot_specs(store: &ConvStore, conv: &str, def: &AgentDef, only: Option<
             .as_deref()
             .and_then(|n| agents.get(n))
             .unwrap_or_else(|| def.clone());
-        let model = Some(pdef.model.clone())
-            .filter(|m| !m.trim().is_empty())
+        let model = first_llm_model(app, &pdef)
+            .or_else(|| Some(pdef.model.clone()).filter(|m| !m.trim().is_empty()))
             .or_else(|| {
                 header
                     .get("model")
@@ -2262,7 +2292,7 @@ fn run_participant(
     let mut factory = Factory {
         model: Some(model.to_string()),
         slot: held_slots.get(&agl::agent::queue_spec(model)).cloned(),
-        reasoning_effort: turn_reasoning(def),
+        reasoning_effort: Some(me.reasoning_effort.clone()).filter(|s| !s.trim().is_empty()).or_else(|| turn_reasoning(def)),
         system_prompt: Some(system.clone()),
         retain_history: Some(true),
         parallel_tools: Some(true),
@@ -2428,7 +2458,7 @@ fn lead_assignment(
     app: &Arc<crate::serve::AppState>,
     store: &ConvStore,
     rt: &tokio::runtime::Runtime,
-    stop: &Cancel,
+    stop: &Arc<Cancel>,
     conv: &str,
     roster: &[crate::conv_store::Participant],
     content: &str,
@@ -2436,86 +2466,168 @@ fn lead_assignment(
 ) -> Vec<i64> {
     let agents: Vec<&crate::conv_store::Participant> =
         roster.iter().filter(|p| p.is_agent() && p.active).collect();
-    let Some(lead) = agents
-        .iter()
-        .find(|p| p.role.as_deref() == Some("lead"))
-        .or_else(|| agents.first())
-    else {
+    let header = store
+        .effective_session(conv)
+        .and_then(|v| v.get("effective").cloned())
+        .unwrap_or(Value::Null);
+    let configured = header
+        .get("lead")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@').to_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut lead_part: Option<&crate::conv_store::Participant> = configured
+        .as_ref()
+        .and_then(|name| {
+            agents.iter().copied().find(|p| {
+                p.handle.eq_ignore_ascii_case(name)
+                    || p.agent_name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        });
+    if lead_part.is_none() && configured.is_none() {
+        lead_part = agents
+            .iter()
+            .copied()
+            .find(|p| p.role.as_deref() == Some("lead"))
+            .or_else(|| agents.first().copied());
+    }
+    let lead_def = configured
+        .as_ref()
+        .and_then(|name| store.agents().get(name))
+        .or_else(|| {
+            lead_part
+                .and_then(|p| p.agent_name.as_deref())
+                .and_then(|n| store.agents().get(n))
+        });
+    let lead_handle = lead_part
+        .map(|p| p.handle.clone())
+        .or_else(|| configured.clone())
+        .or_else(|| lead_def.as_ref().map(|d| d.name.to_ascii_lowercase()));
+    let Some(lead_handle) = lead_handle else {
         return Vec::new();
     };
-    let header = store.effective_session(conv).and_then(|v| v.get("effective").cloned()).unwrap_or(Value::Null);
-    let prompt = crate::group::routing_prompt(
-        header.get("title").and_then(|v| v.as_str()).unwrap_or("untitled"),
-        header.get("purpose").and_then(|v| v.as_str()),
-        lead,
-        roster,
-        content,
+    let Some(lead_def) = lead_def else {
+        return lead_part.map(|p| vec![p.id]).unwrap_or_default();
+    };
+
+    let mut lines = vec![format!(
+        "[Conversation: \"{}\"] You are @{}, the lead of this conversation.",
+        header.get("title").and_then(Value::as_str).unwrap_or("untitled"),
+        lead_handle
+    )];
+    if let Some(p) = header
+        .get("purpose")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        lines.push(String::new());
+        lines.push(format!("Conversation purpose (set by the user): {p}"));
+    }
+    lines.push(String::new());
+    lines.push("Participants:".to_string());
+    for p in &agents {
+        if p.handle.eq_ignore_ascii_case(&lead_handle) {
+            lines.push(format!("- @{} (you)", p.handle));
+        } else {
+            lines.push(format!("- @{}", p.handle));
+        }
+    }
+    lines.push(String::new());
+    lines.push("The message (from the user):".to_string());
+    lines.push(format!("  {}", content.replace('\n', "\n  ")));
+    lines.push(String::new());
+    lines.push(
+        "Call the `chat__route` tool with {\"agent\": \"@handle\"} to choose which participant should answer."
+            .to_string(),
     );
+    let prompt = lines.join("\n");
+
     let model = normalize_ref(
         app,
-        lead
-            .model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
+        first_llm_model(app, &lead_def)
+            .or_else(|| lead_part.and_then(|p| p.model.clone()).filter(|m| !m.trim().is_empty()))
+            .or_else(|| Some(lead_def.model.clone()).filter(|m| !m.trim().is_empty()))
             .or_else(|| header.get("model").and_then(|v| v.as_str()).map(String::from))
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| default_turn_model(app)),
     );
-    // Gateway mode: the routing completion goes through aigw too, stamped
-    // with session/turn/agent metadata (no dep lifecycle — routing is a
-    // short call; aigw's quiet tracking covers it).
-    let lead_def = lead
-        .agent_name
-        .as_deref()
-        .and_then(|n| store.agents().get(n));
-    let prefs = lead_def
-        .as_ref()
-        .map(|d| completion_prefs(d, &model))
-        .unwrap_or_else(|| vec![model.clone()]);
-    let mark = TurnMark::new(&lead.handle, Some(lead.id), 0);
+    let prefs = completion_prefs(&lead_def, &model);
+    let mark = TurnMark::new(&lead_handle, lead_part.map(|p| p.id), 0);
     let mut factory = Factory {
         model: Some(model),
-        system_prompt: Some("You route messages. Reply with JSON only.".into()),
+        system_prompt: Some(lead_def.system_prompt()),
+        reasoning_effort: Some(header.get("leadReasoning").and_then(Value::as_str).unwrap_or("").to_string()).filter(|s| !s.trim().is_empty()).or_else(|| turn_reasoning(&lead_def)),
         retain_history: Some(false),
         ..Default::default()
     };
-    if let Some((proxy, ca, key, headers)) = gateway_factory(app, conv, &mark.id, &lead.handle, &prefs) {
+    if let Some((proxy, ca, key, headers)) =
+        gateway_factory(app, conv, &mark.id, &lead_handle, &prefs)
+    {
         factory.proxy = Some(proxy);
         factory.ca_file = ca;
         factory.api_key = key;
         factory.headers = Some(headers);
     }
-    let routed = Agent::factory(factory)
-    .ok()
-    .and_then(|a| match cancel::block_on(rt, stop, a.run(&prompt)) {
-        Ran::Done(r) => r.ok(),
-        Ran::Stopped => None,
-    })
-    .and_then(|r| crate::group::parse_assignment(&r));
-
-    match routed {
+    let result = Agent::factory(factory).ok().and_then(|mut a| {
+        let enabled = vec![crate::chat_tools::tool_name_for("route")];
+        crate::chat_tools::register(
+            &mut a,
+            app,
+            Some(&enabled),
+            "chat__route",
+            conv,
+            std::sync::Arc::clone(&app.approvals),
+            std::sync::Arc::clone(stop),
+            None,
+        );
+        match cancel::block_on(rt, stop, a.run(&prompt)) {
+            Ran::Done(r) => r.ok(),
+            Ran::Stopped => None,
+        }
+    });
+    if let Some(target) = crate::chat_tools::take_route_target(conv) {
+        let ids: Vec<i64> = agents
+            .iter()
+            .filter(|p| {
+                p.handle.eq_ignore_ascii_case(&target)
+                    || p.agent_name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&target))
+            })
+            .map(|p| p.id)
+            .collect();
+        if !ids.is_empty() {
+            emit(&json!({ "type": "routed", "sessionId": conv, "by": lead_handle,
+                          "assigned": ids.iter().map(|id| {
+                              agents.iter().find(|p| p.id == *id).map(|p| p.handle.clone()).unwrap_or_default()
+                          }).collect::<Vec<_>>() }));
+            return ids;
+        }
+    }
+    match result.and_then(|r| crate::group::parse_assignment(&r)) {
         Some(handles) if !handles.is_empty() => {
             let ids: Vec<i64> = agents
                 .iter()
                 .filter(|p| handles.contains(&p.handle))
                 .map(|p| p.id)
                 .collect();
-            emit(&json!({ "type": "routed", "sessionId": conv, "by": lead.handle,
+            emit(&json!({ "type": "routed", "sessionId": conv, "by": lead_handle,
                           "assigned": handles }));
             if ids.is_empty() {
-                vec![lead.id]
+                lead_part.map(|p| vec![p.id]).unwrap_or_default()
             } else {
                 ids
             }
         }
         _ => {
-            emit(&json!({ "type": "routed", "sessionId": conv, "by": lead.handle,
-                          "assigned": [lead.handle.clone()], "fallback": true }));
-            vec![lead.id]
+            let ids: Vec<i64> = lead_part.map(|p| vec![p.id]).unwrap_or_default();
+            emit(&json!({ "type": "routed", "sessionId": conv, "by": lead_handle,
+                          "assigned": [lead_handle.clone()], "fallback": true }));
+            ids
         }
     }
 }
-
 
 fn classify(
     store: &ConvStore,

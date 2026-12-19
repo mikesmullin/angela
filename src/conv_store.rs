@@ -37,6 +37,7 @@ pub struct Participant {
     pub active: bool,
     pub role: Option<String>,
     pub engagement: Option<String>,
+    pub reasoning_effort: String,
 }
 
 impl Participant {
@@ -63,6 +64,7 @@ impl Participant {
             "active": self.active,
             "role": self.role,
             "engagement": self.engagement,
+            "reasoningEffort": self.reasoning_effort,
         })
     }
 }
@@ -282,7 +284,8 @@ impl ConvStore {
                         context_window, mcp, project_root, project, sandbox, worktree,
                         branch_ref, config, overrides, turns,
                         round_index, round_status, routing, purpose, notes, memory_high,
-                        legacy_format, created_at, updated_at, workspace_root, soul_appendage
+                        legacy_format, created_at, updated_at, workspace_root, soul_appendage,
+                        lead, lead_reasoning
                    FROM conversation WHERE id = ?1",
                 params![id],
                 |r| {
@@ -322,6 +325,8 @@ impl ConvStore {
                         "updatedAt": r.get::<_, String>(31)?,
                         "workspaceRoot": r.get::<_, Option<String>>(32)?,
                         "soulAppendage": r.get::<_, Option<String>>(33)?,
+                        "lead": r.get::<_, Option<String>>(34)?,
+                        "leadReasoning": r.get::<_, Option<String>>(35)?,
                         "worktree": worktree_record(r.get::<_, Option<String>>(18)?),
                     }))
                 },
@@ -390,6 +395,8 @@ impl ConvStore {
             "roundIndex" | "round_index" => "round_index",
             "roundStatus" | "round_status" => "round_status",
             "routing" => "routing",
+            "lead" | "leadAgent" | "lead_agent" => "lead",
+            "leadReasoning" | "lead_reasoning" => "lead_reasoning",
             "purpose" => "purpose",
             "soulAppendage" | "soul_appendage" => "soul_appendage",
             "notes" => "notes",
@@ -580,7 +587,7 @@ impl ConvStore {
     fn participants_in(c: &Connection, conv: &str) -> Vec<Participant> {
         let mut st = match c.prepare(
             "SELECT id, conversation_id, kind, handle, display_name, agent_name, model,
-                    system_prompt, avatar, seat, active, role, engagement
+                    system_prompt, avatar, seat, active, role, engagement, reasoning_effort
                FROM participants WHERE conversation_id = ?1 ORDER BY seat ASC, id ASC",
         ) {
             Ok(s) => s,
@@ -601,6 +608,7 @@ impl ConvStore {
                 active: r.get::<_, i64>(10)? != 0,
                 role: r.get(11)?,
                 engagement: r.get(12)?,
+                reasoning_effort: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
             })
         });
         match rows {
@@ -747,6 +755,7 @@ impl ConvStore {
                     "active" => "active",
                     "agentName" | "agent_name" => "agent_name",
                     "engagement" => "engagement",
+                    "reasoningEffort" | "reasoning_effort" | "reasoning" => "reasoning_effort",
                     _ => continue,
                 };
                 let sql = format!("UPDATE participants SET {col} = ?1 WHERE id = ?2");

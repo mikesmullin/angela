@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS conversation (
     round_index      INTEGER NOT NULL DEFAULT 0,
     round_status     TEXT,
     routing          TEXT NOT NULL DEFAULT 'everyone',
+    lead             TEXT,
+    lead_reasoning   TEXT,
     purpose          TEXT,
     notes            TEXT,
     soul_appendage   TEXT,
@@ -109,6 +111,7 @@ CREATE TABLE IF NOT EXISTS participants (
     active          INTEGER NOT NULL DEFAULT 1,
     role            TEXT,
     engagement      TEXT,
+    reasoning_effort TEXT NOT NULL DEFAULT '',
     UNIQUE (conversation_id, handle)
 );
 CREATE TABLE IF NOT EXISTS nodes (
@@ -321,6 +324,9 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE session_sandbox ADD COLUMN mount_path TEXT",
         "ALTER TABLE session_sandbox ADD COLUMN git_dir TEXT",
         "ALTER TABLE participants ADD COLUMN engagement TEXT",
+        "ALTER TABLE participants ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE conversation ADD COLUMN lead TEXT",
+        "ALTER TABLE conversation ADD COLUMN lead_reasoning TEXT",
         "ALTER TABLE agents ADD COLUMN accent_color TEXT",
         "ALTER TABLE agents ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE agents ADD COLUMN max_turns INTEGER",

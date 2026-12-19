@@ -1083,7 +1083,7 @@ impl Server {
                 }
                 let body = req.json();
                 let mut patch = Map::new();
-                for key in ["purpose", "notes", "routing", "memoryHigh", "title", "workspaceRoot", "worktree", "soulAppendage"] {
+                for key in ["purpose", "notes", "routing", "memoryHigh", "title", "workspaceRoot", "worktree", "soulAppendage", "lead", "leadReasoning"] {
                     if let Some(v) = body.get(key) {
                         patch.insert(key.to_string(), v.clone());
                     }
