@@ -437,12 +437,23 @@ pub fn other_head_servable(store: &ConvStore, gw: &crate::aigw::Aigw, own: &str)
         if sid == own || !seen.insert(sid.to_string()) {
             continue;
         }
-        let deps = row
+        let def = row
             .get("agent")
             .and_then(Value::as_str)
-            .and_then(|n| agents.get(n))
-            .map(|d| d.models)
-            .unwrap_or_default();
+            .and_then(|n| agents.get(n));
+        let mut deps = def.as_ref().map(|d| d.models.clone()).unwrap_or_default();
+        // The turn's actual model (an explicit override, else the agent's
+        // default) is the dep that has to be started — not just the agent's
+        // `models` list, which is usually empty.
+        let primary = row.get("model").and_then(Value::as_str).unwrap_or("").trim();
+        let model = if primary.is_empty() {
+            def.as_ref().map(|d| d.model.clone()).unwrap_or_default()
+        } else {
+            primary.to_string()
+        };
+        if !model.is_empty() {
+            deps = crate::agent_loader::with_model_dep(&model, &deps);
+        }
         let aliases = crate::agent_loader::local_dep_aliases(&deps);
         if aliases.iter().all(|a| gw.is_ready(a)) {
             return true;
@@ -1101,13 +1112,16 @@ pub fn run_turn(
         return Err(TurnError::EmptyContent);
     }
     let direct = direct_reply(store, &req);
+    // An explicit model on the turn (e.g. a benchmark trial's model overlay)
+    // wins over the agent definition's default; the agent's model is the
+    // fallback when the request names none.
     let model = normalize_ref(
         app,
         direct
             .as_ref()
             .and_then(|d| d.model.clone())
-            .or_else(|| Some(def.model.clone()).filter(|m| !m.trim().is_empty()))
             .or_else(|| req.model.clone().filter(|m| !m.trim().is_empty()))
+            .or_else(|| Some(def.model.clone()).filter(|m| !m.trim().is_empty()))
             .or_else(|| req.session_id.as_deref().and_then(|id| store.effective_session(id).and_then(|v| v.get("effective").cloned()))
                 .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
                 .filter(|m| !m.trim().is_empty()))
