@@ -68,12 +68,17 @@ pub fn preset_sandbox(name: &str, file_root: &Path) -> Option<ServerSpec> {
 }
 
 fn spec_of(v: &serde_json::Value, name: &str, file_root: &Path) -> Option<ServerSpec> {
-    let command = expand(v.get("command")?.as_str()?, file_root);
+    let url = v.get("url").and_then(|v| v.as_str()).map(str::to_string);
+    let command = match v.get("command").and_then(|v| v.as_str()) {
+        Some(c) => expand(c, file_root),
+        None if url.is_some() => String::new(),
+        None => return None,
+    };
     let args = v.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).map(|v| expand(v, file_root)).collect()).unwrap_or_default();
     let env = v.get("env").and_then(|v| v.as_object()).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), expand(v, file_root)))).collect()).unwrap_or_default();
     let cwd = v.get("cwd").and_then(|v| v.as_str()).map(|s| expand(s, file_root)).or_else(|| Some(file_root.to_string_lossy().into_owned()));
     let framing = match v.get("framing").and_then(|v| v.as_str()) { Some("lsp") | Some("content-length") => Framing::Lsp, _ => Framing::Newline };
-    Some(ServerSpec { name: name.to_string(), command, args, cwd, env, framing })
+    Some(ServerSpec { name: name.to_string(), command, args, cwd, env, framing, url })
 }
 
 pub fn tool_prefix(server: &str) -> String {

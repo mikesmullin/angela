@@ -33,6 +33,9 @@ pub struct ServerSpec {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub framing: Framing,
+    /// Streamable-HTTP MCP endpoint; when set, the server is connected over
+    /// HTTP instead of being spawned over stdio.
+    pub url: Option<String>,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
@@ -45,7 +48,10 @@ enum Transport {
         next_id: AtomicU64,
         framing: Framing,
     },
-    Http { url: String },
+    Http {
+        url: String,
+        session: Mutex<Option<String>>,
+    },
 }
 
 pub struct McpServer {
@@ -62,6 +68,9 @@ impl McpServer {
 
     pub fn connect_cancellable(spec: &ServerSpec, timeout: Duration, stop: &Cancel) -> Result<Arc<Self>, String> {
         if stop.stopped() { return Err("stopped".into()); }
+        if let Some(url) = &spec.url {
+            return connect_http_cancellable(&spec.name, url, timeout, stop);
+        }
         let mut cmd = Command::new(&spec.command);
         cmd.args(&spec.args)
             .stdin(Stdio::piped())
@@ -166,7 +175,10 @@ impl McpServer {
     pub fn request_cancellable(&self, method: &str, params: Value, timeout: Duration, stop: &Cancel) -> Result<Value, String> {
         if stop.stopped() { return Err("stopped".into()); }
         match &self.transport {
-            Transport::Http { url } => http_rpc(url, method, params, timeout, stop),
+            Transport::Http { url, session } => {
+                let sid = session.lock().unwrap().clone();
+                http_rpc(url, sid.as_deref(), method, params, timeout, stop)
+            }
             Transport::Stdio {
                 pending, next_id, ..
             } => {
@@ -269,15 +281,168 @@ pub fn connect_http(name: &str, url: &str, timeout: Duration) -> Result<Arc<McpS
 }
 
 pub fn connect_http_cancellable(name: &str, url: &str, timeout: Duration, stop: &Cancel) -> Result<Arc<McpServer>, String> {
-    let listed = http_rpc(url, "tools/list", json!({}), timeout, stop)?;
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "angela", "version": "1.0" },
+        }
+    })
+    .to_string();
+    let resp = http_post(url, None, &init, timeout, stop)?;
+    let session = resp.session;
+    let _ = http_post(
+        url,
+        session.as_deref(),
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+        timeout,
+        stop,
+    );
+    let listed = http_rpc(url, session.as_deref(), "tools/list", json!({}), timeout, stop)?;
     Ok(Arc::new(McpServer {
         name: name.to_string(),
         tools: parse_tools(&listed),
         forced_closed: AtomicBool::new(false),
         transport: Transport::Http {
             url: url.to_string(),
+            session: Mutex::new(session),
         },
     }))
+}
+
+struct HttpResp {
+    status: u16,
+    session: Option<String>,
+    payload: Value,
+}
+
+fn http_post(url: &str, session: Option<&str>, body: &str, timeout: Duration, stop: &Cancel) -> Result<HttpResp, String> {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("only http:// MCP urls are supported: {url}"))?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = hostport.split(':').next().unwrap_or(hostport).to_string();
+    let addr: std::net::SocketAddr = hostport
+        .parse()
+        .map_err(|_| format!("bad MCP address: {hostport}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let mut sock = loop {
+        if stop.stopped() { return Err("stopped".into()); }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err(format!("MCP over HTTP: cannot reach {hostport}: timed out")); }
+        match TcpStream::connect_timeout(&addr, remaining.min(POLL)) {
+            Ok(sock) => break sock,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(e) => return Err(format!("MCP over HTTP: cannot reach {hostport}: {e}")),
+        }
+    };
+    sock.set_read_timeout(Some(POLL)).ok();
+    sock.set_write_timeout(Some(POLL)).ok();
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(sid) = session {
+        head.push_str(&format!("mcp-session-id: {sid}\r\n"));
+    }
+    head.push_str("\r\n");
+    for mut bytes in [head.as_bytes(), body.as_bytes()] {
+        while !bytes.is_empty() {
+            if stop.stopped() { return Err("stopped".into()); }
+            if Instant::now() >= deadline { return Err("MCP over HTTP timed out".into()); }
+            match sock.write(bytes) {
+                Ok(0) => return Err("MCP over HTTP: connection closed".into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut body_target: Option<usize> = None;
+    loop {
+        if stop.stopped() { return Err("stopped".into()); }
+        if Instant::now() >= deadline { return Err("MCP over HTTP timed out".into()); }
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+        // Stop as soon as the response is complete: a 202/204 (or empty-body)
+        // answer never closes a keep-alive connection, and a content-length
+        // body is done once we have all its bytes — waiting for EOF would
+        // stall until the server's keep-alive timeout.
+        if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            if status == 202 || status == 204 || head.contains("content-length: 0") {
+                break;
+            }
+            if body_target.is_none() {
+                body_target = head
+                    .lines()
+                    .find(|l| l.starts_with("content-length:"))
+                    .and_then(|l| l.split_once(':').and_then(|(_, v)| v.trim().parse::<usize>().ok()))
+                    .map(|cl| split + 4 + cl);
+            }
+            if let Some(target) = body_target {
+                if raw.len() >= target {
+                    break;
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let split = text
+        .find("\r\n\r\n")
+        .ok_or_else(|| "MCP over HTTP: malformed response".to_string())?;
+    let (headers, rest) = text.split_at(split);
+    let status: u16 = headers
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let session = headers
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    let mut body_text = rest.trim_start_matches("\r\n\r\n").to_string();
+    // The devserver answers chunked; unwrap the framing or JSON parsing fails
+    // (silently empty tool lists / results).
+    if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        body_text = dechunk(&body_text);
+    }
+    // Streamable-HTTP servers may answer with an SSE envelope; take the last data: line.
+    if headers.to_ascii_lowercase().contains("text/event-stream") {
+        let mut last = String::new();
+        for line in body_text.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                last = data.trim().to_string();
+            }
+        }
+        body_text = last;
+    }
+    let payload: Value = serde_json::from_str(body_text.trim()).unwrap_or(Value::Null);
+    Ok(HttpResp { status, session, payload })
 }
 
 fn dechunk(s: &str) -> String {
@@ -303,100 +468,24 @@ fn dechunk(s: &str) -> String {
     out
 }
 
-fn http_rpc(url: &str, method: &str, params: Value, timeout: Duration, stop: &Cancel) -> Result<Value, String> {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
-
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("only http:// MCP urls are supported: {url}"))?;
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let host = hostport.split(':').next().unwrap_or(hostport).to_string();
-    let addr: std::net::SocketAddr = hostport
-        .parse()
-        .map_err(|_| format!("bad MCP address: {hostport}"))?;
-
-    let body = json!({ "id": 1, "method": method, "params": params }).to_string();
-    let deadline = Instant::now() + timeout;
-    let mut sock = loop {
-        if stop.stopped() { return Err("stopped".into()); }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { return Err(format!("MCP over HTTP: cannot reach {hostport}: timed out")); }
-        match TcpStream::connect_timeout(&addr, remaining.min(POLL)) {
-            Ok(sock) => break sock,
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
-            Err(e) => return Err(format!("MCP over HTTP: cannot reach {hostport}: {e}")),
-        }
-    };
-    sock.set_read_timeout(Some(POLL)).ok();
-    sock.set_write_timeout(Some(POLL)).ok();
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    );
-    for mut bytes in [head.as_bytes(), body.as_bytes()] {
-        while !bytes.is_empty() {
-            if stop.stopped() { return Err("stopped".into()); }
-            if Instant::now() >= deadline { return Err("MCP over HTTP timed out".into()); }
-            match sock.write(bytes) {
-                Ok(0) => return Err("MCP over HTTP: connection closed".into()),
-                Ok(n) => bytes = &bytes[n..],
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-    }
-
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        if stop.stopped() { return Err("stopped".into()); }
-        if Instant::now() >= deadline { return Err("MCP over HTTP timed out".into()); }
-        match sock.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let split = text
-        .find("\r\n\r\n")
-        .ok_or_else(|| "MCP over HTTP: malformed response".to_string())?;
-    let (headers, rest) = text.split_at(split);
-    let status: u16 = headers
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    let body_text = rest.trim_start_matches("\r\n\r\n");
-    // The devserver answers chunked; unwrap the framing or JSON parsing fails
-    // (silently empty tool lists / results).
-    let body_text = if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        dechunk(body_text)
-    } else {
-        body_text.to_string()
-    };
-    let payload: Value = serde_json::from_str(body_text.trim()).unwrap_or(Value::Null);
-
-    if !(200..300).contains(&status) {
-        let msg = payload
+fn http_rpc(url: &str, session: Option<&str>, method: &str, params: Value, timeout: Duration, stop: &Cancel) -> Result<Value, String> {
+    let body = json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params }).to_string();
+    let resp = http_post(url, session, &body, timeout, stop)?;
+    if !(200..300).contains(&resp.status) {
+        let msg = resp
+            .payload
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .map(str::to_string)
-            .unwrap_or_else(|| format!("HTTP {status}"));
+            .unwrap_or_else(|| format!("HTTP {}", resp.status));
         return Err(msg);
     }
-    Ok(payload
+    Ok(resp
+        .payload
         .get("result")
         .cloned()
-        .unwrap_or_else(|| payload.clone()))
+        .unwrap_or_else(|| resp.payload.clone()))
 }
 
 fn read_loop(stdout: std::process::ChildStdout, framing: Framing, pending: &Pending) {

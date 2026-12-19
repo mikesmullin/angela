@@ -74,6 +74,7 @@ pub fn exec_spec(
         cwd: None,
         env: Vec::new(),
         framing: guest.framing.clone(),
+        url: None,
     })
 }
 
