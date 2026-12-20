@@ -160,14 +160,15 @@ pub fn deferred_tool(
     gate: &Gate,
     body: Box<dyn Fn(&Value) -> Result<String, String> + Send + Sync>,
 ) -> bool {
-    let stop = gate.stop.clone();
+    let gate = gate.clone();
+    let gate_name = name.to_string();
     let (properties, required) = crate::mcp::schema_parts(schema);
     agent
         .tool(name, description, properties, required, move |args: &Value| {
-            if stop.stopped() {
-                return Err("stopped".into());
+            match gate.permits(&gate_name, args) {
+                Ok(()) => body(args),
+                Err(denied) => Ok(denied),
             }
-            body(args)
         })
         .is_ok()
         && agent.end_turn_after(name)
@@ -737,5 +738,6 @@ pub fn register(
         ));
     }
 
+    crate::harness::prune_tools(agent, allow_text, enabled, aliases);
     n
 }

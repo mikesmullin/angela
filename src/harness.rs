@@ -793,6 +793,62 @@ fn tool_access(def: &AgentDef) -> Option<(Vec<String>, String)> {
     ))
 }
 
+fn allow_text_includes(text: &str, name: &str) -> bool {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(crate::agent_loader::ACL_ASK_MARKER) {
+            let rest = rest.trim();
+            if !rest.is_empty() && crate::allowlist::matches_tool(rest, name) {
+                return true;
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if crate::allowlist::matches_tool(line, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn tool_filter(
+    allow_text: &str,
+    enabled: Option<&Vec<String>>,
+    aliases: Option<&HashMap<String, String>>,
+) -> std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync> {
+    let text = allow_text.to_string();
+    let included = enabled.cloned();
+    let reverse: HashMap<String, String> = aliases
+        .map(|m| m.iter().map(|(real, alias)| (alias.clone(), real.clone())).collect())
+        .unwrap_or_default();
+    std::sync::Arc::new(move |name: &str| {
+        let real = reverse.get(name).map(String::as_str).unwrap_or(name);
+        let text_allows = allow_text_includes(&text, real);
+        match &included {
+            Some(list) => list.iter().any(|entry| entry == real || entry == name) || text_allows,
+            None => text_allows,
+        }
+    })
+}
+
+pub(crate) fn prune_tools(
+    agent: &mut Agent,
+    allow_text: &str,
+    enabled: Option<&Vec<String>>,
+    aliases: Option<&HashMap<String, String>>,
+) {
+    if enabled.is_none() && allow_text.trim().is_empty() {
+        return;
+    }
+    let filter = tool_filter(allow_text, enabled, aliases);
+    agent.tools.retain(|name, _| filter(name));
+}
+
 fn install_tool_list_filter(
     agent: &mut Agent,
     allow_text: &str,
@@ -802,18 +858,9 @@ fn install_tool_list_filter(
     if enabled.is_none() && allow_text.trim().is_empty() {
         return;
     }
-    let text = allow_text.to_string();
-    let included = enabled.cloned();
-    let reverse: HashMap<String, String> = aliases
-        .map(|m| m.iter().map(|(real, alias)| (alias.clone(), real.clone())).collect())
-        .unwrap_or_default();
-    agent.tool_list_filter = Some(std::sync::Arc::new(move |name: &str| {
-        let real = reverse.get(name).map(String::as_str).unwrap_or(name);
-        match &included {
-            Some(list) => list.iter().any(|entry| entry == real || entry == name),
-            None => crate::allowlist::matches_tool(&text, real),
-        }
-    }));
+    let filter = tool_filter(allow_text, enabled, aliases);
+    agent.tools.retain(|name, _| filter(name));
+    agent.tool_list_filter = Some(filter);
 }
 
 pub fn register_tools(
