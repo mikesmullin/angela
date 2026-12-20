@@ -285,7 +285,7 @@ impl ConvStore {
                         branch_ref, config, overrides, turns,
                         round_index, round_status, routing, purpose, notes, memory_high,
                         legacy_format, created_at, updated_at, workspace_root, soul_appendage,
-                        lead, lead_reasoning
+                        lead, lead_reasoning, phrases
                    FROM conversation WHERE id = ?1",
                 params![id],
                 |r| {
@@ -327,6 +327,10 @@ impl ConvStore {
                         "soulAppendage": r.get::<_, Option<String>>(33)?,
                         "lead": r.get::<_, Option<String>>(34)?,
                         "leadReasoning": r.get::<_, Option<String>>(35)?,
+                        "phrases": match from_json_text(r.get::<_, Option<String>>(36)?) {
+                            Value::Array(rows) => Value::Array(rows),
+                            _ => Value::Array(Vec::new()),
+                        },
                         "worktree": worktree_record(r.get::<_, Option<String>>(18)?),
                     }))
                 },
@@ -397,6 +401,7 @@ impl ConvStore {
             "routing" => "routing",
             "lead" | "leadAgent" | "lead_agent" => "lead",
             "leadReasoning" | "lead_reasoning" => "lead_reasoning",
+            "phrases" => "phrases",
             "purpose" => "purpose",
             "soulAppendage" | "soul_appendage" => "soul_appendage",
             "notes" => "notes",
@@ -410,7 +415,7 @@ impl ConvStore {
     }
 
     const JSON_COLUMNS: &'static [&'static str] =
-        &["mcp", "config", "overrides", "approve_mode", "worktree"];
+        &["mcp", "config", "overrides", "approve_mode", "worktree", "phrases"];
 
     pub fn update_meta(&self, id: &str, patch: Map<String, Value>) -> Option<Value> {
         self.with(|c| {

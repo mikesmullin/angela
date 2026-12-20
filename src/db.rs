@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 pub const DDL: &str = r#"CREATE TABLE IF NOT EXISTS schema_meta (
     key   TEXT PRIMARY KEY,
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS conversation (
     notes            TEXT,
     soul_appendage   TEXT,
     memory_high      INTEGER,
+    phrases          TEXT,
     legacy_format    TEXT,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
@@ -341,6 +342,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE conversation ADD COLUMN branch_ref TEXT",
         "ALTER TABLE conversation ADD COLUMN workspace_root TEXT",
         "ALTER TABLE conversation ADD COLUMN soul_appendage TEXT",
+        "ALTER TABLE conversation ADD COLUMN phrases TEXT",
         "ALTER TABLE principal DROP COLUMN location",
         "ALTER TABLE agents DROP COLUMN policy_mode",
         "ALTER TABLE conversation DROP COLUMN policy_mode",
