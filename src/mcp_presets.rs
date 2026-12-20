@@ -19,7 +19,7 @@ fn servers() -> serde_json::Map<String, serde_json::Value> {
 }
 
 pub fn names() -> Vec<String> {
-    servers().into_iter().filter(|(_, v)| v.get("disabled").and_then(|v| v.as_bool()) != Some(true))
+    servers().into_iter().filter(|(_, v)| v.get("enabled").and_then(|v| v.as_bool()) != Some(false))
         .map(|(name, _)| name).collect()
 }
 
@@ -39,7 +39,7 @@ pub fn all() -> Vec<PresetInfo> {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string(),
-            disabled: v.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            disabled: v.get("enabled").and_then(|v| v.as_bool()) == Some(false),
             name,
         })
         .collect()
@@ -63,7 +63,7 @@ pub fn preset(name: &str, file_root: &Path) -> Option<ServerSpec> {
 pub fn preset_sandbox(name: &str, file_root: &Path) -> Option<ServerSpec> {
     let entries = servers();
     let v = entries.get(name)?;
-    if v.get("disabled").and_then(|v| v.as_bool()) == Some(true) { return None; }
+    if v.get("enabled").and_then(|v| v.as_bool()) == Some(false) { return None; }
     spec_of(v.get("sandbox")?, name, file_root)
 }
 
