@@ -1479,6 +1479,93 @@ impl ConvStore {
         })
     }
 
+    pub fn set_label(&self, conv: &str, node_id: &str, name: &str) -> bool {
+        self.with(|c| {
+            let exists: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM nodes WHERE id = ?1 AND conversation_id = ?2",
+                    params![node_id, conv],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                return false;
+            }
+            let _ = c.execute(
+                "UPDATE nodes SET goto_enabled = 0, goto_label = NULL
+                  WHERE conversation_id = ?1 AND goto_label = ?2 AND id <> ?3",
+                params![conv, name, node_id],
+            );
+            c.execute(
+                "UPDATE nodes SET goto_enabled = 1, goto_label = ?1
+                  WHERE id = ?2 AND conversation_id = ?3",
+                params![name, node_id, conv],
+            )
+            .unwrap_or(0)
+                > 0
+        })
+    }
+
+    pub fn label_target(&self, conv: &str, name: &str) -> Option<String> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT id FROM nodes
+                  WHERE conversation_id = ?1 AND goto_enabled = 1 AND goto_label = ?2
+                  ORDER BY seq DESC LIMIT 1",
+                params![conv, name],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+    }
+
+    pub fn branch_labels(&self, conv: &str) -> Vec<(String, String)> {
+        self.path(conv)
+            .into_iter()
+            .filter_map(|node| {
+                let goto = node.goto?;
+                if !goto.enabled || goto.label.is_empty() {
+                    return None;
+                }
+                Some((goto.label, node.id))
+            })
+            .collect()
+    }
+
+    pub fn labels(&self, conv: &str) -> Vec<(String, String)> {
+        self.with(|c| {
+            let mut st = match c.prepare(
+                "SELECT goto_label, id FROM nodes
+                  WHERE conversation_id = ?1 AND goto_enabled = 1 AND goto_label IS NOT NULL
+                  ORDER BY seq ASC",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let out = match st.query_map(params![conv], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                Ok(it) => it.filter_map(|r| r.ok()).collect(),
+                Err(_) => Vec::new(),
+            };
+            out
+        })
+    }
+
+    pub fn clear_label(&self, conv: &str, name: &str) -> bool {
+        self.with(|c| {
+            c.execute(
+                "UPDATE nodes SET goto_enabled = 0, goto_label = NULL
+                  WHERE conversation_id = ?1 AND goto_label = ?2",
+                params![conv, name],
+            )
+            .unwrap_or(0)
+                > 0
+        })
+    }
+
 
     pub fn participant_view(&self, conv: &str, pid: i64) -> (i64, i64, bool, Option<String>) {
         self.with(|c| {

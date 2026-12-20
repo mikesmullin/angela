@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use agl::agent::Agent;
@@ -19,6 +20,60 @@ fn route_targets() -> &'static std::sync::Mutex<std::collections::HashMap<String
 
 pub fn take_route_target(session: &str) -> Option<String> {
     route_targets().lock().ok()?.remove(session)
+}
+
+#[derive(Clone)]
+pub struct PendingGoto {
+    pub label: String,
+    pub summarize: bool,
+    pub note: String,
+}
+
+static PENDING_GOTOS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, PendingGoto>>> =
+    std::sync::OnceLock::new();
+static PENDING_LABELS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
+    std::sync::OnceLock::new();
+
+fn pending_gotos() -> &'static std::sync::Mutex<HashMap<String, PendingGoto>> {
+    PENDING_GOTOS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn pending_labels() -> &'static std::sync::Mutex<HashMap<String, Vec<String>>> {
+    PENDING_LABELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn take_pending_goto(session: &str) -> Option<PendingGoto> {
+    pending_gotos().lock().ok()?.remove(session)
+}
+
+pub fn has_pending_goto(session: &str) -> bool {
+    pending_gotos()
+        .lock()
+        .ok()
+        .is_some_and(|map| map.contains_key(session))
+}
+
+fn request_label(session: &str, name: &str) {
+    if let Ok(mut map) = pending_labels().lock() {
+        map.entry(session.to_string()).or_default().push(name.to_string());
+    }
+}
+
+pub fn has_pending_label(session: &str) -> bool {
+    pending_labels()
+        .lock()
+        .ok()
+        .is_some_and(|map| map.get(session).is_some_and(|list| !list.is_empty()))
+}
+
+pub fn take_pending_label(session: &str) -> Option<String> {
+    let mut map = pending_labels().lock().ok()?;
+    let list = map.get_mut(session)?;
+    let label = if list.is_empty() { None } else { Some(list.remove(0)) };
+    if list.is_empty() {
+        map.remove(session);
+    }
+    label
 }
 
 pub type ExtraTools = Arc<dyn Fn(&mut Agent, &Gate) + Send + Sync>;
@@ -141,6 +196,8 @@ pub fn names() -> Vec<String> {
         "sessions_prompt",
         "participants_list",
         "route",
+        "label",
+        "goto",
     ]
     .iter()
     .map(|t| tool_name(t))
@@ -488,6 +545,139 @@ pub fn register(
         }),
     ) {
         n += 1;
+    }
+
+    let a = Arc::clone(app);
+    let sess = session.to_string();
+    if one(
+        agent,
+        "label",
+        "Bookmark the current chat position under a name, so you can return to it later \
+         with the goto tool. The label must be unique on the current session branch. \
+         Use it to checkpoint known-good states (e.g. before a risky refactor).",
+        json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string", "description": "Name for this bookmark; must be unique on the current branch." }
+            },
+            "required": ["label"]
+        }),
+        enabled,
+        allow_text,
+        session,
+        &approvals,
+        &stop,
+        aliases,
+        Box::new(move |args: &Value| {
+            let name = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("`label` is required")?;
+            let existing: Vec<String> = a
+                .store
+                .branch_labels(&sess)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect();
+            if existing.iter().any(|label| label == name) {
+                return Err(format!(
+                    "Label \"{name}\" already exists on this session branch. Existing labels: {}. Choose a unique label and try again.",
+                    if existing.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        existing.join(", ")
+                    }
+                ));
+            }
+            request_label(&sess, name);
+            Ok(format!(
+                "Labeled current position as \"{name}\". Please acknowledge that the label was created successfully."
+            ))
+        }),
+    ) {
+        n += 1;
+    }
+
+    let a = Arc::clone(app);
+    let sess = session.to_string();
+    if one(
+        agent,
+        "goto",
+        "Rewind the conversation to a bookmark created with the label tool. All turns after \
+         that position drop out of the model's context (they stay in the session file, \
+         reachable via /tree). Set summarize=true to keep a short AI recap of the abandoned \
+         turns. After the jump, your note is delivered as a user message so you continue \
+         working from the checkpoint. Rewinds the conversation only — file edits, git state, \
+         and running processes are NOT reverted. This ends the current turn; do no further \
+         work after calling it.",
+        json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string", "description": "Name of the bookmark to jump back to." },
+                "summarize": {
+                    "type": "boolean",
+                    "description": "Keep a short AI summary of the abandoned turns in context."
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Instructions delivered as a user message after the jump so the agent continues from the checkpoint (e.g. the next task in a loop). Defaults to a generic continue prompt."
+                }
+            },
+            "required": ["label"]
+        }),
+        enabled,
+        allow_text,
+        session,
+        &approvals,
+        &stop,
+        aliases,
+        Box::new(move |args: &Value| {
+            let name = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("`label` is required")?;
+            if a.store.label_target(&sess, name).is_none() {
+                let known: Vec<String> = a.store.labels(&sess).into_iter().map(|(l, _)| l).collect();
+                let known = if known.is_empty() { "(none)".to_string() } else { known.join(", ") };
+                return Err(format!("No label named \"{name}\". Known labels: {known}"));
+            }
+            let summarize = args.get("summarize").and_then(Value::as_bool).unwrap_or(false);
+            let note = args
+                .get("note")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if let Ok(mut map) = pending_gotos().lock() {
+                map.insert(
+                    sess.clone(),
+                    PendingGoto {
+                        label: name.to_string(),
+                        summarize,
+                        note: note.clone(),
+                    },
+                );
+            }
+            Ok(format!(
+                "Jump to \"{name}\" queued — the conversation rewinds when this turn ends{}. Then {}. Do not do any more work: further turns will be pruned from context.",
+                if summarize { " (abandoned turns will be summarized first)" } else { "" },
+                if note.is_empty() {
+                    "a continue prompt will arrive as a user message".to_string()
+                } else {
+                    format!("your note will arrive as a user message: \"{note}\"")
+                }
+            ))
+        }),
+    ) {
+        n += 1;
+        agent.end_turn_after(&crate::agent_loader::resolve_display(
+            agent,
+            aliases,
+            &tool_name("goto"),
+        ));
     }
 
     let a = Arc::clone(app);

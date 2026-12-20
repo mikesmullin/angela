@@ -610,6 +610,89 @@ impl std::fmt::Display for TurnError {
     }
 }
 
+fn apply_pending_labels(store: &ConvStore, conv: &str, node_id: &str) {
+    if node_id.is_empty() {
+        return;
+    }
+    while let Some(label) = crate::chat_tools::take_pending_label(conv) {
+        store.set_label(conv, node_id, &label);
+    }
+}
+
+fn process_pending_goto(
+    app: &Arc<crate::serve::AppState>,
+    store: &ConvStore,
+    conv: &str,
+    agent: &str,
+    model: &str,
+) {
+    let Some(pending) = crate::chat_tools::take_pending_goto(conv) else {
+        return;
+    };
+    let Some(target) = store.label_target(conv, &pending.label) else {
+        return;
+    };
+    let old_path = store.path(conv);
+    let new_path = store.chain_through(&target);
+    let common = old_path
+        .iter()
+        .zip(new_path.iter())
+        .take_while(|(a, b)| a.id == b.id)
+        .count();
+    let abandoned = &old_path[common..];
+
+    let mut note = pending.note.trim().to_string();
+    if note.is_empty() {
+        note = format!(
+            "Continue from the \"{}\" checkpoint. The conversation was just rewound here by the goto tool; turns after the checkpoint are no longer in your context.",
+            pending.label
+        );
+    }
+    if pending.summarize {
+        let mut lines: Vec<String> = Vec::new();
+        for node in abandoned {
+            if !node.visible {
+                continue;
+            }
+            let text = match node.kind.as_str() {
+                "context_window" => {
+                    let role = node.role.as_deref().unwrap_or("");
+                    if role != "user" && role != "assistant" {
+                        continue;
+                    }
+                    node.content.clone().unwrap_or_default()
+                }
+                "tool_call" => node
+                    .payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| format!("[tool call: {name}]"))
+                    .unwrap_or_default(),
+                _ => continue,
+            };
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !flat.is_empty() {
+                lines.push(flat.chars().take(300).collect());
+            }
+        }
+        if !lines.is_empty() {
+            let summary = lines.join(" / ");
+            let summary = if summary.chars().count() > 1200 {
+                format!("{}…", summary.chars().take(1200).collect::<String>())
+            } else {
+                summary
+            };
+            note = format!("Summary of the abandoned turns: {summary}\n\n{note}");
+        }
+    }
+    if !store.set_cursor(conv, Some(&target)) {
+        return;
+    }
+    if let Some(send) = app.prompt_sender.clone() {
+        send(conv, note, agent.to_string(), model.to_string());
+    }
+}
+
 fn item_to_message(item: &ContextItem) -> Option<Message> {
     match item.role.as_str() {
         "user" | "assistant" if item.tool_calls.is_none() => Some(Message::text(
@@ -1150,6 +1233,8 @@ pub fn run_turn(
                 .filter(|m| !m.trim().is_empty()))
             .unwrap_or_else(|| default_turn_model(app)),
     );
+    let goto_agent = def.name.clone();
+    let goto_model = model.clone();
     let session_id = resolve_session(store, tabs, &req)?;
     emit(&json!({ "type": "session", "tabId": req.tab_id, "sessionId": session_id }));
 
@@ -1717,6 +1802,12 @@ pub fn run_turn(
             sealed_id = w.event_id;
         }
     }
+    let label_node = if sealed_id.is_empty() {
+        store.cursor(&session_id).unwrap_or_default()
+    } else {
+        sealed_id.clone()
+    };
+    apply_pending_labels(store, &session_id, &label_node);
     let handle = store
         .agent_participants(&session_id)
         .first()
@@ -1729,6 +1820,9 @@ pub fn run_turn(
     }));
 
     store.record_turn_complete(&session_id, Some(elapsed_ms));
+    if crate::chat_tools::has_pending_goto(&session_id) {
+        process_pending_goto(app, store, &session_id, &goto_agent, &goto_model);
+    }
     emit(&json!({ "type": "done", "ok": true, "sessionId": session_id }));
     Ok(())
 }
@@ -2119,6 +2213,7 @@ pub fn run_round(
                     ),
                 )
                 .map_err(|e| TurnError::Store(e.to_string()))?;
+            apply_pending_labels(store, &conv, &node.event_id);
             store.append_own_turn(&conv, me.id, &task.prompt, &text, Some(&task.task_id));
             let seq = store.node(&node.event_id).map(|n| n.seq).unwrap_or(task.seen_through_seq);
             advance(store, &conv, &me.id, seq, round_index, &task.task_id);
@@ -2160,6 +2255,9 @@ pub fn run_round(
         store.set_participant_view(&conv, p.id, seq, round_index, false, None, Some(s.status()));
     }
     store.record_turn_complete(&conv, None);
+    if crate::chat_tools::has_pending_goto(&conv) {
+        process_pending_goto(app, store, &conv, "", "");
+    }
     let was_stopped = s == crate::group::Settled::Stopped;
     if was_stopped {
         let _ = store.append_event(
