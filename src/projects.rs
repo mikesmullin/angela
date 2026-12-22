@@ -174,13 +174,17 @@ impl ConvStore {
     pub fn create_project(&self, raw: &str) -> Result<String, String> {
         let name = normalize(raw)?;
         let now = now_iso();
+        // Propagate failures: a swallowed INSERT leaves conversations pointing
+        // at a project row that never existed (dangling project references).
         self.with(|c| {
-            let _ = c.execute(
+            c.execute(
                 "INSERT INTO projects (name, created_at) VALUES (?1, ?2)
                  ON CONFLICT(name) DO NOTHING",
                 params![name, now],
-            );
-        });
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })?;
         Ok(name)
     }
 

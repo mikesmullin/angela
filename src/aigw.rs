@@ -49,7 +49,7 @@ pub fn from_env() -> Option<Arc<Aigw>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "aigw".to_string());
+        .unwrap_or_default();
     Some(Aigw::new(url, ca_path(), api_key))
 }
 
@@ -99,6 +99,9 @@ impl Aigw {
         let mut b = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(5));
+        if url.starts_with("https://") && !api_key.is_empty() {
+            b = b.redirect(reqwest::redirect::Policy::none());
+        }
         if let Some(path) = ca_file.as_deref() {
             if let Ok(pem) = std::fs::read(path) {
                 if let Ok(ca) = reqwest::Certificate::from_pem(&pem) {
@@ -129,14 +132,25 @@ impl Aigw {
     }
 
     pub fn api_key(&self) -> &str {
-        &self.api_key
+        if self.api_key.is_empty() { "aigw" } else { &self.api_key }
     }
 
     // -- HTTP helpers -------------------------------------------------------
 
+    fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+        let mut request = self.client.get(format!("{}{}", self.url, path));
+        if self.url.starts_with("https://") && !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+        request
+    }
+
     fn get_json(&self, path: &str) -> Option<Value> {
-        let resp = self.client.get(format!("{}{}", self.url, path)).send().ok()?;
+        let resp = self.get(path).send().ok()?;
         if !resp.status().is_success() {
+            if path == "/v1/models" {
+                eprintln!("angela: aigw GET {path}: HTTP {}", resp.status());
+            }
             return None;
         }
         resp.json().ok()
@@ -153,21 +167,47 @@ impl Aigw {
     /// `GET /state`, TTL-cached (the drain-then-swap check ticks per 250 ms
     /// while an item is held).
     pub fn state(&self) -> Option<Value> {
+        self.lifecycle_state().ok().flatten()
+    }
+
+    pub fn lifecycle_state(&self) -> Result<Option<Value>, String> {
         {
             let inner = self.inner.lock().unwrap();
-            if let (Some(at), Some(v)) = (inner.state_at, inner.state.as_ref()) {
-                if at.elapsed() < STATE_TTL {
-                    return Some(v.clone());
+            if let Some(at) = inner.state_at {
+                let ttl = if inner.state.is_some() { STATE_TTL } else { CATALOG_TTL };
+                if at.elapsed() < ttl {
+                    return Ok(inner.state.clone());
                 }
             }
         }
-        let v = self.get_json("/state")?;
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.state = Some(v.clone());
-            inner.state_at = Some(Instant::now());
+        let resp = self.get("/state").timeout(Duration::from_secs(5)).send()
+            .map_err(|e| format!("aigw GET /state: {}", e.without_url()))?;
+        let status = resp.status();
+        let html = resp.headers().get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/html"));
+        let state = if matches!(status.as_u16(), 404 | 405) || (status.is_success() && html) {
+            None
+        } else if !status.is_success() {
+            return Err(format!("aigw GET /state: HTTP {status}"));
+        } else {
+            let v = resp.json::<Value>().map_err(|_| "aigw GET /state: invalid JSON")?;
+            if !v["presets"].is_array() {
+                return Err("aigw GET /state: missing presets array".into());
+            }
+            Some(v)
+        };
+        let mut inner = self.inner.lock().unwrap();
+        inner.state = state.clone();
+        inner.state_at = Some(Instant::now());
+        Ok(state)
+    }
+
+    fn has_lifecycle(&self) -> Result<bool, String> {
+        if self.inner.lock().unwrap().state.is_some() {
+            return Ok(true);
         }
-        Some(v)
+        Ok(self.lifecycle_state()?.is_some())
     }
 
     /// Phase of a preset per `/state` (`running`, `starting`, `stopped`, …).
@@ -262,6 +302,11 @@ impl Aigw {
         if locals.is_empty() {
             return (Vec::new(), Vec::new());
         }
+        match self.lifecycle_state() {
+            Ok(None) => return (Vec::new(), Vec::new()),
+            Err(e) => return (Vec::new(), locals.into_iter().map(|a| (a, e.clone())).collect()),
+            Ok(Some(_)) => {}
+        }
         let aigw: &Aigw = self;
         std::thread::scope(|s| {
             let handles: Vec<_> = locals
@@ -330,6 +375,9 @@ impl Aigw {
     }
 
     pub fn stop_preset(&self, alias: &str) -> Result<(), String> {
+        if !self.has_lifecycle()? {
+            return Err("gateway does not support preset administration".into());
+        }
         let url = format!("{}/admin/presets/{}/stop", self.url, alias);
         let resp = self
             .client
@@ -346,9 +394,7 @@ impl Aigw {
     }
 
     fn invalidate_state(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.state = None;
-        inner.state_at = None;
+        self.inner.lock().unwrap().state_at = None;
     }
 
     /// Turn start/end notification (PLAN Phase 3.13 / 4.18). `models` is
@@ -361,6 +407,9 @@ impl Aigw {
         phase: &str,
         models: &[String],
     ) -> Result<(), String> {
+        if !self.has_lifecycle()? {
+            return Ok(());
+        }
         let body = json!({ "session": session, "turn": turn, "phase": phase, "models": models });
         let resp = self
             .client
@@ -379,6 +428,9 @@ impl Aigw {
     /// Tell aigw the session's work was cancelled, so it releases the in-flight
     /// slot now instead of when it next writes to a client that has gone away.
     pub fn abort(&self, session: &str, turn: Option<&str>) -> Result<usize, String> {
+        if !self.has_lifecycle()? {
+            return Ok(0);
+        }
         let body = json!({ "session": session, "turn": turn });
         let resp = self
             .client
