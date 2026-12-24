@@ -2090,12 +2090,12 @@ pub fn run_round(
             }
         }
     };
-    let mut responders: Vec<i64> = if crate::group::mentions(&content).is_empty() {
+    let responders: Vec<i64> = if crate::group::mentions(&content).is_empty() {
         invites.iter().map(|(pid, _)| *pid).collect()
     } else {
         crate::group::responders(&roster, &content, 0, &[], &[])
     };
-    let mut round_index: i64 = 0;
+    let round_index: i64 = 0;
     let mut published: usize = 0;
 
     let settled = 'rounds: loop {
@@ -2296,11 +2296,8 @@ pub fn run_round(
         if direct.is_some() {
             break crate::group::Settled::SilentRound;
         }
-        round_index += 1;
-        responders = crate::group::responders(&roster, &content, round_index, &round_texts, &replied);
-        if responders.is_empty() {
-            break crate::group::Settled::SilentRound;
-        }
+        // Only human messages trigger turns; agents respond within the turn.
+        break crate::group::Settled::SilentRound;
     };
 
     let s = settled;
