@@ -2090,7 +2090,11 @@ pub fn run_round(
             }
         }
     };
-    let mut responders: Vec<i64> = invites.iter().map(|(pid, _)| *pid).collect();
+    let mut responders: Vec<i64> = if crate::group::mentions(&content).is_empty() {
+        invites.iter().map(|(pid, _)| *pid).collect()
+    } else {
+        crate::group::responders(&roster, &content, 0, &[], &[])
+    };
     let mut round_index: i64 = 0;
     let mut published: usize = 0;
 
