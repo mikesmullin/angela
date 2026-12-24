@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 static MEDIA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 type Resolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
 type ToolHook = Arc<dyn Fn(&str, &str, &Value, &mut String) + Send + Sync>;
+type PreToolHook = Arc<dyn Fn(&str, &str, &mut Value) -> Result<(), String> + Send + Sync>;
 type Registrar = Arc<dyn Fn(&str, &str) + Send + Sync>;
 static RESOLVER: OnceLock<Resolver> = OnceLock::new();
 static TOOL_HOOK: OnceLock<ToolHook> = OnceLock::new();
+static PRE_TOOL_HOOK: OnceLock<PreToolHook> = OnceLock::new();
 static REGISTRAR: OnceLock<Registrar> = OnceLock::new();
 
 thread_local! {
@@ -33,6 +35,10 @@ pub fn set_tool_hook(f: ToolHook) {
     let _ = TOOL_HOOK.set(f);
 }
 
+pub fn set_pre_tool_hook(f: PreToolHook) {
+    let _ = PRE_TOOL_HOOK.set(f);
+}
+
 pub fn set_artifact_registrar(f: Registrar) {
     let _ = REGISTRAR.set(f);
 }
@@ -47,6 +53,15 @@ pub fn with_session<T>(session: &str, f: impl FnOnce() -> T) -> T {
 pub fn post_tool(session: &str, tool: &str, args: &Value, text: &mut String) {
     if let Some(hook) = TOOL_HOOK.get() {
         hook(session, tool, args, text);
+    }
+}
+
+/// Pre-dispatch hook: may rewrite args, or return Err(text) to reject the
+/// call — the Err text becomes the tool result without invoking the server.
+pub fn pre_tool(session: &str, tool: &str, args: &mut Value) -> Result<(), String> {
+    match PRE_TOOL_HOOK.get() {
+        Some(hook) => hook(session, tool, args),
+        None => Ok(()),
     }
 }
 

@@ -900,11 +900,15 @@ pub fn register_tools(
                 required,
                 move |args: &Value| {
                     if stop.stopped() { return Ok("stopped".into()); }
-                    let cmd = allowlist::command_line(&gate_name, args);
+                    let mut args = args.clone();
+                    if let Err(text) = crate::media::pre_tool(&session, &gate_name, &mut args) {
+                        return Ok(text);
+                    }
+                    let cmd = allowlist::command_line(&gate_name, &args);
                     if !allowlist::is_allowed(&allow_text, &gate_name, &cmd)
                         && !approvals.pinned(&session, &gate_name, &cmd)
                     {
-                        let decision = approvals.ask_cancellable(&session, &gate_name, &cmd, args, &stop);
+                        let decision = approvals.ask_cancellable(&session, &gate_name, &cmd, &args, &stop);
                         if !decision.allowed() {
                             return Ok(format!(
                                 "denied: `{display_name}`{} was not approved by the user. \
@@ -925,11 +929,11 @@ pub fn register_tools(
                         TOOL_TIMEOUT
                     };
                     let result = crate::media::with_session(&session, || {
-                        srv.call_tool_cancellable(&remote, args, timeout, &stop)
+                        srv.call_tool_cancellable(&remote, &args, timeout, &stop)
                     });
                     match result {
                         Ok(mut text) => {
-                            crate::media::post_tool(&session, &gate_name, args, &mut text);
+                            crate::media::post_tool(&session, &gate_name, &args, &mut text);
                             Ok(text)
                         }
                         Err(e) => Ok(format!("error: {e}")),
@@ -1771,6 +1775,9 @@ pub fn run_turn(
         }
         Ran::Done(Ok(a)) => a,
         Ran::Done(Err(e)) => {
+            // Keep whatever streamed before the failure visible as the
+            // assistant's partial answer, then surface the error below it.
+            said.flush(store, &session_id, &mark, emit);
             store.set_status(&session_id, "error");
             let msg = e.to_string();
             let _ = store.append_event(
@@ -2591,7 +2598,13 @@ fn run_participant(
             said.flush(store, conv, mark, emit);
             return Err(TurnError::Stopped);
         }
-        Ran::Done(r) => r.map_err(|e| TurnError::Agent(e.to_string()))?,
+        Ran::Done(r) => {
+            if let Err(e) = r {
+                said.flush(store, conv, mark, emit);
+                return Err(TurnError::Agent(e.to_string()));
+            }
+            r.unwrap()
+        }
     };
 
     said.finish(store, conv, mark, emit);
@@ -2822,29 +2835,17 @@ fn decide_now(
     let user_label = store.user_label();
     let mut history: Vec<String> = Vec::new();
     let mut headed: Option<(i32, i32)> = None;
-    for n in store.path(conv).iter() {
-        if n.kind != "context_window" || !n.visible {
-            continue;
-        }
-        let Some(text) = n.content.clone() else { continue };
-        let sender = match n.role.as_deref() {
-            Some("user") => user_label.clone(),
-            _ => n
-                .participant_id
-                .and_then(|id| roster.iter().find(|p| p.id == id))
-                .map(|p| p.handle.clone())
-                .unwrap_or_else(|| "assistant".into()),
-        };
-        if let Some(e) = crate::environment::epoch_from_iso(&n.ts) {
+    for (ts, sender, text) in crate::group::history_entries(&store.path(conv), roster, &user_label) {
+        if let Some(e) = crate::environment::epoch_from_iso(&ts) {
             let key = crate::environment::day_key(e);
             if headed != Some(key) {
-                if let Some(h) = crate::relevance::day_header(&n.ts) {
+                if let Some(h) = crate::relevance::day_header(&ts) {
                     history.push(h);
                 }
                 headed = Some(key);
             }
         }
-        history.push(crate::relevance::history_line(&n.ts, &sender, &text));
+        history.push(crate::relevance::history_line(&ts, &sender, &text));
     }
 
     let identity = me

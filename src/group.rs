@@ -49,6 +49,54 @@ pub fn preamble(name: &str, identity: &str) -> String {
 
 pub const MAX_CONTEXT_TURNS: usize = 40;
 
+/// Visible history entries from the conversation path: `context_window`
+/// messages plus the posted text of speech tools (tool calls whose name ends
+/// in `__webhook_reply`, e.g. `slack__webhook_reply`), so summaries carry what
+/// the agent actually said through speech tools.
+pub fn history_entries(
+    path: &[TreeNode],
+    roster: &[Participant],
+    user_label: &str,
+) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for n in path {
+        if !n.visible {
+            continue;
+        }
+        let (role, text) = match n.kind.as_str() {
+            "context_window" => {
+                let role = n.role.as_deref().unwrap_or("");
+                if !matches!(role, "user" | "assistant") {
+                    continue;
+                }
+                (role.to_string(), n.content.clone())
+            }
+            "tool_call" => {
+                let name = n.payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if !name.ends_with("__webhook_reply") {
+                    continue;
+                }
+                match n.payload.pointer("/args/text").and_then(|v| v.as_str()) {
+                    Some(t) if !t.trim().is_empty() => ("assistant".to_string(), Some(t.to_string())),
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        let Some(text) = text else { continue };
+        let sender = match role.as_str() {
+            "user" => user_label.to_string(),
+            _ => n
+                .participant_id
+                .and_then(|id| roster.iter().find(|p| p.id == id))
+                .map(|p| p.handle.clone())
+                .unwrap_or_else(|| "assistant".into()),
+        };
+        out.push((n.ts.clone(), sender, text));
+    }
+    out
+}
+
 pub fn project(
     path: &[TreeNode],
     me_id: i64,
@@ -66,42 +114,26 @@ pub fn project(
     }
     let mut blocks: Vec<Block> = Vec::new();
     let mut headed: Option<(i32, i32)> = None;
-    for n in path {
-        if n.kind != "context_window" || !n.visible {
-            continue;
-        }
-        if !matches!(n.role.as_deref(), Some("user") | Some("assistant")) {
-            continue;
-        }
-        let Some(text) = n.content.clone() else { continue };
-        if n.participant_id == Some(me_id) {
+    for (ts, sender, text) in history_entries(path, roster, user_label) {
+        if sender == me_handle {
             blocks.push(Block::Mine(crate::relevance::history_line(
-                &n.ts,
+                &ts,
                 &me_handle,
                 &text,
             )));
             continue;
         }
-        let sender = match n.role.as_deref() {
-            Some("user") => user_label.to_string(),
-            _ => n
-                .participant_id
-                .and_then(|id| roster.iter().find(|p| p.id == id))
-                .map(|p| p.handle.clone())
-                .unwrap_or_else(|| "assistant".into()),
-        };
-        let line = crate::relevance::history_line(&n.ts, &sender, &text);
         let mut pending: Vec<String> = Vec::new();
-        if let Some(e) = crate::environment::epoch_from_iso(&n.ts) {
+        if let Some(e) = crate::environment::epoch_from_iso(&ts) {
             let key = crate::environment::day_key(e);
             if headed != Some(key) {
-                if let Some(h) = crate::relevance::day_header(&n.ts) {
+                if let Some(h) = crate::relevance::day_header(&ts) {
                     pending.push(h);
                 }
                 headed = Some(key);
             }
         }
-        pending.push(line);
+        pending.push(crate::relevance::history_line(&ts, &sender, &text));
         match blocks.last_mut() {
             Some(Block::Said(lines)) => lines.extend(pending),
             _ => blocks.push(Block::Said(pending)),
