@@ -71,7 +71,7 @@ pub fn exec_spec(
         name: guest.name.clone(),
         command,
         args: host,
-        cwd: Some(crate::harness::SANDBOX_MOUNT.to_string()),
+        cwd: None,
         env: Vec::new(),
         framing: guest.framing.clone(),
         url: None,
